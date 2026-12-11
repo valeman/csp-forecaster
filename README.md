@@ -1,8 +1,45 @@
-# csp_forecaster
+# csp-forecaster
 
-A standalone, installable package for Conformal Seasonal Pools (CSP) — the
-training-free probabilistic time-series forecaster from the paper [Training-Free
-Probabilistic Time-Series Forecasting with Conformal Seasonal Pools](https://arxiv.org/abs/2605.03789).
+[![PyPI](https://img.shields.io/pypi/v/csp-forecaster)](https://pypi.org/project/csp-forecaster/)
+[![Python](https://img.shields.io/pypi/pyversions/csp-forecaster)](https://pypi.org/project/csp-forecaster/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Standalone, installable package for **Conformal Seasonal Pools (CSP)** — including the training-free probabilistic forecaster from [Training-Free Probabilistic Time-Series Forecasting with Conformal Seasonal Pools](https://arxiv.org/abs/2605.03789) (COPA 2026) and the new three-tier **CSP / CSP+ / CSP-Ultra** family introduced in **v1.0.0**.
+
+## Three-Tier Family (v1.0.0)
+
+| Tier | Class / Mode | Dependencies | Speed / Series | Large-Scale Benchmark Highlights |
+|---|---|---|---:|---|
+| **CSP** | `CSP` / `mode="fast"` | Pure NumPy | 0.9 s | Training-free auto-ACF seasonal pools; top-3 of 78 methods across 2,642 multi-collection datasets (rel WIS 0.701) |
+| **CSP+** *(default)* | `CSPPlus` / `mode="plus"` | NumPy (+ optional scikit-learn) | 3.5 s | **#1 of 78 methods** across 2,642 multi-collection datasets (rel WIS 0.640, 0 faults/refusals, 95/90/50% coverage 0.943 / 0.896 / 0.496) |
+| **CSP-Ultra** | `CSPUltra` / `mode="ultra"` | NumPy + scikit-learn (`[ultra]`) | 12.5 s | Flagship multi-quantile & regime-adaptive pools: **-26.2% to -31.7% WIS vs CSP** and **-6.9% WIS vs CSP+** across all 5 frequency regimes (10-sec to daily), with exact 95/90/80/50% coverage **0.948 / 0.899 / 0.794 / 0.514** and 0 failures |
+
+### Quickstart
+
+```bash
+pip install csp-forecaster          # Pure NumPy (CSP + CSP+)
+pip install "csp-forecaster[ultra]" # Enables full gradient-boosted quantile pools in CSP-Ultra
+```
+
+```python
+import numpy as np
+from csp_forecaster import CSPForecaster, CSP, CSPPlus, CSPUltra
+
+t = np.arange(200, dtype=float)
+y = 100.0 + 10.0 * np.sin(2.0 * np.pi * t / 12.0) + np.random.default_rng(0).normal(0, 1.5, 200)
+
+# Balanced default champion (CSP+)
+model = CSPForecaster(mode="plus", seasonal_period=12, alpha=0.1).fit(y[:180])
+fc = model.forecast(h=12)              # fc.point, fc.lower, fc.upper
+
+# Strictly causal rolling-origin backtest with CSP-Ultra
+ultra = CSPUltra(seasonal_period=12, alpha=0.1).fit(y[:180])
+res = ultra.run(y[180:], alpha=[0.05, 0.1, 0.5], batch_size=10)
+```
+
+All original `ConformalSeasonalPool` (`mode="fast"` / `mode="legacy"`) and `CSPModel` APIs remain 100% backward-compatible.
+
+---
 
 CSP produces a full predictive sample per horizon by blending two components:
 

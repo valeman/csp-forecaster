@@ -4,23 +4,51 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csp-forecaster"
-version = "0.2.3"
-description = "Conformal Seasonal Pools (CSP): a training-free probabilistic time-series forecaster"
+version = "1.0.0"
+description = "Conformal Seasonal Pools (CSP, CSP+, CSP-Ultra): distribution-free probabilistic time-series forecasting"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "Valery Manokhin" }]
+authors = [{ name = "Valery Manokhin", email = "val@valeriy.ai" }]
 dependencies = ["numpy>=1.21"]
+keywords = [
+    "conformal prediction",
+    "time series",
+    "probabilistic forecasting",
+    "prediction intervals",
+    "seasonal forecasting",
+    "csp",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.urls]
+Homepage = "https://github.com/valeman/csp-forecaster"
+Source = "https://github.com/valeman/csp-forecaster"
+Issues = "https://github.com/valeman/csp-forecaster/issues"
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
-# Optional JIT acceleration for the per-step quantile kernel.
-# Pure numpy is the default; installing numba gives ~5-15% extra speed
-# once the JIT cache is warm. Most users do NOT need this.
+ultra = ["scikit-learn>=1.3"]
 numba = ["numba>=0.59"]
+all = ["scikit-learn>=1.3", "numba>=0.59"]
+test = ["pytest>=7", "scikit-learn>=1.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

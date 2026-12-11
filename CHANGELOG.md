@@ -5,6 +5,17 @@ All notable changes to `csp-forecaster` are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] — 2026-12-11
+
+### Added
+
+- **Three-tier forecasting API (`CSPForecaster`, `CSP`, `CSPPlus`, `CSPUltra`):**
+  - `mode="fast"` (**CSP**): pure-NumPy auto-ACF seasonal and target selection (`level` vs `diff`).
+  - `mode="plus"` (**CSP+**, default): adaptive multi-pool engine combining volatility-scaled pools, lag-regression pools, near-tie combination, online level adjustment, and outer tail calibration. Ranked #1 of 78 methods across 2,642 multi-collection datasets (rel WIS 0.640, 0 failures).
+  - `mode="ultra"` (**CSP-Ultra**): flagship engine adding multi-scale 11-quantile gradient-boosted pools, lag-weighted pattern-KNN pools, robust winsorized level pools, and two-sided outer calibration (95/90/80/50% empirical coverage 0.948 / 0.899 / 0.794 / 0.514; -26.2% to -31.7% WIS vs CSP and -6.9% WIS vs CSP+ on fresh 200-series hold-out).
+- **PyPI Trusted Publishing workflow** (`.github/workflows/publish.yml`) and optional extras `ultra` (`scikit-learn>=1.3`) and `all`.
+- Full backward compatibility preserved for `ConformalSeasonalPool` (`mode="fast"` / `mode="legacy"`), `CSPModel`, and all existing tests.
+
 ## [0.2.3] — 2026-11-22
 
 ### Changed
