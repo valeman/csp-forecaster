@@ -1,14 +1,16 @@
-"""CSP-Ultra (CSPUltraEngine): Flagship multi-quantile & regime-adaptive Conformal Seasonal Pools."""
+"""CSP-Ultra (CSPUltraEngine): Flagship multi-quantile & regime-adaptive Conformal Seasonal Pools (bit-exact accelerated)."""
 
 from __future__ import annotations
 
 import copy
+
 import numpy as np
 from ._adapters import CSPAutoACF, PredictionInterval, VAL_ALPHAS, _diff_X, _wis
+from ._fast_quantiles import RegimeRollingQuantile, RollingQuantile, _lerp_sorted, fit_gbq_quantiles
 
 
 CAL_ON = True
-CAL_MIN_ALPHA = 0.10 
+CAL_MIN_ALPHA = 0.10
 GRID = tuple(float(g) for g in np.round(np.arange(0.2, 0.951, 0.025), 3))
 OUTER_CAL = True
 GRID_OUT = (0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.125, 0.15, 0.175)
@@ -39,17 +41,19 @@ class EWMPool:
     def __init__(self, alpha): self.alpha = alpha; self.e = np.empty(0)
     def fit(self, X, y): self.e = np.asarray(y, float)[-self.POOL:]; return self
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n); e = self.e
+        X = np.asarray(X, float); n = len(X); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        rq = RollingQuantile(self.e, self.POOL); qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5)
         for i in range(n):
-            if i > 0: e = np.append(e, X[i, 0])[-self.POOL:]
-            lo[i], hi[i], pt[i] = np.quantile(e, [self.alpha / 2, 1 - self.alpha / 2, 0.5])
+            if i > 0: rq.push(X[i, 0])
+            q = rq.quantiles(qs); lo[i], hi[i], pt[i] = q[0], q[1], q[2]
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n); e = self.e
-        qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        X = np.asarray(X, float); n = len(X); K = len(alphas); lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
+        rq = RollingQuantile(self.e, self.POOL)
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
         for i in range(n):
-            if i > 0: e = np.append(e, X[i, 0])[-self.POOL:]
-            q = np.quantile(e, qs); lo[:, i], hi[:, i], pt[i] = q[:K], q[K:2 * K], q[-1]
+            if i > 0: rq.push(X[i, 0])
+            q = rq.quantiles(qs); lo[:, i], hi[:, i], pt[i] = q[:K], q[K:2 * K], q[-1]
         return lo, hi, pt
     def update(self, X, y): self.e = np.append(self.e, np.asarray(y, float))[-self.POOL:]
 
@@ -71,20 +75,21 @@ class ARPool:
             self.w = self._ridge(X[:, :self.p], y); self.e = y - self._pt(X)
         self.w = self._ridge(X[:, :self.p], y); return self
     def predict(self, X):
-        X = np.asarray(X, float); pt = self._pt(X); n = len(X); lo = np.empty(n); hi = np.empty(n); e = self.e
+        X = np.asarray(X, float); pt = self._pt(X); n = len(X); lo = np.empty(n); hi = np.empty(n)
+        rq = RollingQuantile(self.e, self.POOL); qs = (self.alpha / 2, 1 - self.alpha / 2)
         for i in range(n):
-            if i > 0: e = np.append(e, X[i, 0] - pt[i - 1])[-self.POOL:]
-            ql, qh = np.quantile(e, [self.alpha / 2, 1 - self.alpha / 2]); lo[i], hi[i] = pt[i] + ql, pt[i] + qh
+            if i > 0: rq.push(X[i, 0] - pt[i - 1])
+            ql, qh = rq.quantiles(qs); lo[i], hi[i] = pt[i] + ql, pt[i] + qh
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); pt = self._pt(X); n = len(X); K = len(alphas); lo = np.empty((K, n)); hi = np.empty((K, n)); e = self.e
-        qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas]
+        X = np.asarray(X, float); pt = self._pt(X); n = len(X); K = len(alphas); lo = np.empty((K, n)); hi = np.empty((K, n))
+        rq = RollingQuantile(self.e, self.POOL)
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas])
         for i in range(n):
-            if i > 0: e = np.append(e, X[i, 0] - pt[i - 1])[-self.POOL:]
-            q = np.quantile(e, qs); lo[:, i], hi[:, i] = pt[i] + q[:K], pt[i] + q[K:]
+            if i > 0: rq.push(X[i, 0] - pt[i - 1])
+            q = rq.quantiles(qs); lo[:, i], hi[:, i] = pt[i] + q[:K], pt[i] + q[K:]
         return lo, hi, pt
     def update(self, X, y): self.e = np.append(self.e, np.asarray(y, float) - self._pt(X))[-self.POOL:]
-
 
 
 class ARVolPool(ARPool):
@@ -114,24 +119,35 @@ class ARVolPool(ARPool):
         st[0] = self.lam_ * (cap if ar > cap else ar) + (1.0 - self.lam_) * st[0]
     def predict(self, X):
         X = np.asarray(X, float); n = len(X); pt_all = self._pt(X)
-        st = [self.vst[0], list(self.vst[1]), self.vst[2]]
+        s, floor = self.vst[0], self.vst[2]; rq = RollingQuantile(self.vst[1], self.POOL)
         lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5); lam = self.lam_; oml = 1.0 - lam
         for i in range(n):
-            sc = max(st[0], st[2]); z = np.asarray(st[1][-self.POOL:], float)
-            ql, qh, qm = np.quantile(z, [self.alpha / 2, 1 - self.alpha / 2, 0.5])
-            lo[i], hi[i], pt[i] = pt_all[i] + sc * ql, pt_all[i] + sc * qh, pt_all[i] + sc * qm
-            if i + 1 < n: self._step_v(st, float(X[i + 1, 0]) - float(pt_all[i]))
+            sc = s if s > floor else floor
+            ql, qh, qm = rq.quantiles(qs)
+            p_i = pt_all[i]
+            lo[i], hi[i], pt[i] = p_i + sc * ql, p_i + sc * qh, p_i + sc * qm
+            if i + 1 < n:
+                r = float(X[i + 1, 0]) - float(p_i); v = r / sc
+                rq.push(12.0 if v > 12.0 else (-12.0 if v < -12.0 else v))
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
         X = np.asarray(X, float); n = len(X); K = len(alphas); pt_all = self._pt(X)
-        st = [self.vst[0], list(self.vst[1]), self.vst[2]]
+        s, floor = self.vst[0], self.vst[2]; rq = RollingQuantile(self.vst[1], self.POOL)
         lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
-        qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        lam = self.lam_; oml = 1.0 - lam
         for i in range(n):
-            sc = max(st[0], st[2]); z = np.asarray(st[1][-self.POOL:], float)
-            q = np.quantile(z, qs)
-            lo[:, i], hi[:, i], pt[i] = pt_all[i] + sc * q[:K], pt_all[i] + sc * q[K:2 * K], pt_all[i] + sc * q[-1]
-            if i + 1 < n: self._step_v(st, float(X[i + 1, 0]) - float(pt_all[i]))
+            sc = s if s > floor else floor
+            q = rq.quantiles(qs); p_i = pt_all[i]
+            lo[:, i], hi[:, i], pt[i] = p_i + sc * q[:K], p_i + sc * q[K:2 * K], p_i + sc * q[-1]
+            if i + 1 < n:
+                r = float(X[i + 1, 0]) - float(p_i); v = r / sc
+                rq.push(12.0 if v > 12.0 else (-12.0 if v < -12.0 else v))
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s
         return lo, hi, pt
     def update(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float).ravel()
@@ -139,13 +155,17 @@ class ARVolPool(ARPool):
         for r in res: self._step_v(self.vst, float(r))
         self.vst[1] = self.vst[1][-self.POOL:]
 
+
 class ScaledPool:
     """Adaptive conformal residual pool."""
     LAM = 0.1; POOL = 1000
     SHORT_LAM = 0.3; SHORT_N = 300
     def __init__(self, alpha, a): self.alpha = alpha; self.a = a
     def _step(self, st, x_prev, y):
-        anc = self.a * x_prev + (1 - self.a) * st[0]; r = y - anc; z = float(np.clip(r / max(st[1], st[3]), -12.0, 12.0))
+        anc = self.a * x_prev + (1 - self.a) * st[0]; r = y - anc
+        sc = st[1] if st[1] > st[3] else st[3]
+        v = r / sc
+        z = 12.0 if v > 12.0 else (-12.0 if v < -12.0 else v)
         st[2].append(z); st[1] = self.LAM * abs(r) + (1 - self.LAM) * st[1]; st[0] = anc
     def fit(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float); d = np.abs(np.diff(y[:200])) if len(y) > 2 else np.ones(1)
@@ -155,20 +175,33 @@ class ScaledPool:
         for i in range(len(y)): self._step(self.st, X[i, 0], y[i])
         self.st[2] = self.st[2][-self.POOL:]; return self
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); st = [self.st[0], self.st[1], list(self.st[2]), self.st[3]]
+        X = np.asarray(X, float); n = len(X)
+        anc_prev, s, floor = self.st[0], self.st[1], self.st[3]
+        rq = RollingQuantile(self.st[2], self.POOL)
         lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5); a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = np.asarray(st[2][-self.POOL:])
-            ql, qh, qm = np.quantile(z, [self.alpha / 2, 1 - self.alpha / 2, 0.5]); lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            ql, qh, qm = rq.quantiles(qs); lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
+            if i + 1 < n:
+                r = float(X[i + 1, 0]) - anc; v = r / sc
+                rq.push(12.0 if v > 12.0 else (-12.0 if v < -12.0 else v))
+                s = lam * abs(r) + oml * s; anc_prev = anc
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); st = [self.st[0], self.st[1], list(self.st[2]), self.st[3]]
-        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n); qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        X = np.asarray(X, float); n = len(X); K = len(alphas)
+        anc_prev, s, floor = self.st[0], self.st[1], self.st[3]
+        rq = RollingQuantile(self.st[2], self.POOL)
+        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = np.asarray(st[2][-self.POOL:])
-            q = np.quantile(z, qs); lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            q = rq.quantiles(qs); lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
+            if i + 1 < n:
+                r = float(X[i + 1, 0]) - anc; v = r / sc
+                rq.push(12.0 if v > 12.0 else (-12.0 if v < -12.0 else v))
+                s = lam * abs(r) + oml * s; anc_prev = anc
         return lo, hi, pt
     def update(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float).ravel()
@@ -219,16 +252,36 @@ class QRPool:
     def predict(self, X):
         X = np.asarray(X, float); n = len(X); a = float(self.alpha); G = self._grid(X); lo, hi = self._at(G, a)
         Q, t = self.Q, self.t; plo, phi = self._at(Q, a); sc = np.maximum(plo - t, t - phi)
+        rq = RollingQuantile(sc, self.POOL)
         L = np.empty(n); U = np.empty(n)
         for i in range(n):
             if i > 0:
-                ti = (X[i, 0] - X[i - 1, 0]) / self.s; sc = np.append(sc, max(lo[i - 1] - ti, ti - hi[i - 1]))[-self.POOL:]
-            c = np.quantile(sc, min(1.0, (1 - a) * (1 + 1 / len(sc))))
+                ti = (X[i, 0] - X[i - 1, 0]) / self.s
+                rq.push(max(float(lo[i - 1]) - ti, ti - float(hi[i - 1])))
+            c = rq.quantile(min(1.0, (1 - a) * (1 + 1 / len(rq))))
             l, u = lo[i] - c, hi[i] + c
             if l > u: l = u = 0.5 * (l + u)
             L[i], U[i] = l, u
         pt = np.clip(G[:, len(self.TAUS) // 2], L, U)
         return PredictionInterval(lower=X[:, 0] + self.s * L, upper=X[:, 0] + self.s * U, point=X[:, 0] + self.s * pt)
+    def predict_multi(self, X, alphas):
+        X = np.asarray(X, float); n = len(X); K = len(alphas); G = self._grid(X)
+        lo = np.empty((K, n)); hi = np.empty((K, n))
+        tb = (X[1:, 0] - X[:-1, 0]) / self.s if n > 1 else np.empty(0)
+        for k, a in enumerate(alphas):
+            a = float(a); gl, gh = self._at(G, a); plo, phi = self._at(self.Q, a)
+            sc = np.maximum(plo - self.t, self.t - phi)
+            rq = RollingQuantile(sc, self.POOL)
+            for i in range(n):
+                if i > 0:
+                    ti = float(tb[i - 1])
+                    rq.push(max(float(gl[i - 1]) - ti, ti - float(gh[i - 1])))
+                c = rq.quantile(min(1.0, (1 - a) * (1 + 1 / len(rq))))
+                l, u = gl[i] - c, gh[i] + c
+                if l > u: l = u = 0.5 * (l + u)
+                lo[k, i], hi[k, i] = l, u
+        pt = np.clip(G[:, len(self.TAUS) // 2], lo[0], hi[0])
+        return X[:, 0] + self.s * lo, X[:, 0] + self.s * hi, X[:, 0] + self.s * pt
     def update(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float).ravel()
         self.Q = np.vstack([self.Q, self._grid(X)])[-self.POOL:]; self.t = np.append(self.t, (y - X[:, 0]) / self.s)[-self.POOL:]
@@ -244,22 +297,20 @@ class GBQPool(QRPool):
     _h = (0.01, 0.025, 0.05, 0.1, 0.25)
     TAUS = np.array(_h + (0.5,) + tuple(1 - t for t in reversed(_h)))
     def _fitq(self, A, t):
-        from sklearn.ensemble import HistGradientBoostingRegressor as HGB
-        try:
-            from threadpoolctl import threadpool_limits
-        except ImportError:
-            from contextlib import nullcontext as threadpool_limits
-        with threadpool_limits(limits=1):
-            return [HGB(loss="quantile", quantile=float(tau), max_iter=self.GB_IT, max_depth=3, learning_rate=0.1, min_samples_leaf=15,
-                        early_stopping=False, random_state=0).fit(A[:, 1:], t) for tau in self.TAUS]
+        return fit_gbq_quantiles(A[:, 1:], t, self.TAUS, self.GB_IT, 15)
     def _grid(self, X):
         try:
             from threadpoolctl import threadpool_limits
         except ImportError:
             from contextlib import nullcontext as threadpool_limits
-        F = self._feat(X)[:, 1:]
+        F = np.ascontiguousarray(self._feat(X)[:, 1:], dtype=np.float64)
         with threadpool_limits(limits=1):
             return np.sort(np.column_stack([m.predict(F) for m in self.W]), axis=1)
+    def _clone_for_eval(self):
+        c = object.__new__(type(self))
+        c.alpha = self.alpha; c.p = self.p; c.s = self.s
+        c.W = self.W; c.Q = self.Q.copy(); c.t = self.t.copy()
+        return c
     def fit(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float); self.p = min(self.P, X.shape[1] - 1)
         if self.p < 1 or len(y) < 300: raise ValueError("GBQPool: too little data")
@@ -271,12 +322,16 @@ class GBQPool(QRPool):
         return self
     def predict_multi(self, X, alphas):
         X = np.asarray(X, float); n = len(X); K = len(alphas); G = self._grid(X); lo = np.empty((K, n)); hi = np.empty((K, n))
-        tb = (X[1:, 0] - X[:-1, 0]) / self.s; n0 = len(self.t)
+        tb = (X[1:, 0] - X[:-1, 0]) / self.s if n > 1 else np.empty(0)
         for k, a in enumerate(alphas):
-            a = float(a); gl, gh = self._at(G, a); plo, phi = self._at(self.Q, a); sc = np.maximum(plo - self.t, self.t - phi)
-            if n > 1: sc = np.concatenate([sc, np.maximum(gl[:-1] - tb, tb - gh[:-1])])
+            a = float(a); gl, gh = self._at(G, a); plo, phi = self._at(self.Q, a)
+            sc = np.maximum(plo - self.t, self.t - phi)
+            rq = RollingQuantile(sc, self.POOL)
             for i in range(n):
-                w = sc[max(0, n0 + i - self.POOL):n0 + i]; c = np.quantile(w, min(1.0, (1 - a) * (1 + 1 / len(w))))
+                if i > 0:
+                    ti = float(tb[i - 1])
+                    rq.push(max(float(gl[i - 1]) - ti, ti - float(gh[i - 1])))
+                c = rq.quantile(min(1.0, (1 - a) * (1 + 1 / len(rq))))
                 l, u = gl[i] - c, gh[i] + c
                 if l > u: l = u = 0.5 * (l + u)
                 lo[k, i], hi[k, i] = l, u
@@ -286,18 +341,14 @@ class GBQPool(QRPool):
 GB_ON = True; GB_MIN_COLS = 12; GB_MIN_ROWS = 500
 GB_SEASONS = (1, 1440, 288, 48, 24, 7)
 QR8_ON = True
+
+
 class CondPool(ScaledPool):
     """Adaptive conformal residual pool."""
-    SHK = 15; MINQ = 10
-    def _q(self, st, qs):
-        z = np.asarray(st[2][-self.POOL:]); qa = np.quantile(z, qs)
-        if st[5] == 0: return qa
-        g = np.asarray(st[4][-self.POOL:]); zc = z[g == st[5]]; m = len(zc)
-        if m < self.MINQ: return qa
-        shk_eff = 30 if len(z) < 300 else 15; w = m / (m + shk_eff); return w * np.quantile(zc, qs) + (1 - w) * qa
-    MINC = 100
+    SHK = 15; MINQ = 10; MINC = 100
     def _step(self, st, x_prev, y):
-        sg = st[5]; ScaledPool._step(self, st, x_prev, y); st[4].append(sg); r = st[2][-1]; st[5] = 0 if r == 0 else (1 if r > 0 else -1) * (2 if abs(r) > 1.0 else 1)
+        sg = st[5]; ScaledPool._step(self, st, x_prev, y); st[4].append(sg)
+        r = st[2][-1]; st[5] = 0 if r == 0 else (1 if r > 0 else -1) * (2 if abs(r) > 1.0 else 1)
     def fit(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float); d = np.abs(np.diff(y[:200])) if len(y) > 2 else np.ones(1)
         floor = max(1e-12, 1e-10 * float(np.mean(np.abs(y)))); s0 = max(float(np.mean(d)), floor)
@@ -305,39 +356,55 @@ class CondPool(ScaledPool):
         self.st = [X[0, 0], s0, [], floor, [], 0]
         for i in range(len(y)): self._step(self.st, X[i, 0], y[i])
         self.st[2] = self.st[2][-self.POOL:]; self.st[4] = self.st[4][-self.POOL:]; return self
-    def _z(self, st):
-        z = np.asarray(st[2][-self.POOL:]); g = np.asarray(st[4][-self.POOL:]); m = g == st[5]
-        return z[m] if st[5] != 0 and m.sum() >= self.MINC else z
-    def _cp(self): return [self.st[0], self.st[1], list(self.st[2]), self.st[3], list(self.st[4]), self.st[5]]
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); st = self._cp(); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        X = np.asarray(X, float); n = len(X)
+        anc_prev, s, floor, cur_g = self.st[0], self.st[1], self.st[3], self.st[5]
+        rq = RegimeRollingQuantile(self.st[2], self.st[4], self.POOL)
+        lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5); a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = self._z(st)
-            ql, qh, qm = self._q(st, [self.alpha / 2, 1 - self.alpha / 2, 0.5]); lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            ql, qh, qm = rq.shrunk_quantiles(cur_g, qs, self.MINQ)
+            lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
+            if i + 1 < n:
+                sg = cur_g; r = float(X[i + 1, 0]) - anc; v = r / sc
+                zv = 12.0 if v > 12.0 else (-12.0 if v < -12.0 else v)
+                rq.push(zv, sg)
+                s = lam * abs(r) + oml * s; anc_prev = anc
+                cur_g = 0 if zv == 0 else (1 if zv > 0 else -1) * (2 if abs(zv) > 1.0 else 1)
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); st = self._cp()
-        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n); qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        X = np.asarray(X, float); n = len(X); K = len(alphas)
+        anc_prev, s, floor, cur_g = self.st[0], self.st[1], self.st[3], self.st[5]
+        rq = RegimeRollingQuantile(self.st[2], self.st[4], self.POOL)
+        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = self._z(st)
-            q = self._q(st, qs); lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            q = rq.shrunk_quantiles(cur_g, qs, self.MINQ)
+            lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
+            if i + 1 < n:
+                sg = cur_g; r = float(X[i + 1, 0]) - anc; v = r / sc
+                zv = 12.0 if v > 12.0 else (-12.0 if v < -12.0 else v)
+                rq.push(zv, sg)
+                s = lam * abs(r) + oml * s; anc_prev = anc
+                cur_g = 0 if zv == 0 else (1 if zv > 0 else -1) * (2 if abs(zv) > 1.0 else 1)
         return lo, hi, pt
+    def update(self, X, y):
+        X = np.asarray(X, float); y = np.asarray(y, float).ravel()
+        for i in range(len(y)): self._step(self.st, X[i, 0], y[i])
+        self.st[2] = self.st[2][-self.POOL:]; self.st[4] = self.st[4][-self.POOL:]
 
 
 class LevPool(ScaledPool):
     """Adaptive conformal residual pool."""
-    SHK = 15; MINQ = 10
-    def _q(self, st, qs):
-        z = np.asarray(st[2][-self.POOL:]); qa = np.quantile(z, qs)
-        if st[5] == 0: return qa
-        g = np.asarray(st[4][-self.POOL:]); zc = z[g == st[5]]; m = len(zc)
-        if m < self.MINQ: return qa
-        shk_eff = 30 if len(z) < 300 else 15; w = m / (m + shk_eff); return w * np.quantile(zc, qs) + (1 - w) * qa
-    MINC = 100
+    SHK = 15; MINQ = 10; MINC = 100
+    _CAP_VOL = False
     def _step(self, st, x_prev, y):
-        sg = st[5]; ScaledPool._step(self, st, x_prev, y); st[4].append(sg); r = st[2][-1]; st[6] = 0.02 * y + (1 - 0.02) * st[6]; st[5] = (0 if r == 0 else (1 if r > 0 else -1) * (2 if abs(r) > 1.0 else 1)) * 10 + (1 if y > st[6] else -1)
+        sg = st[5]; ScaledPool._step(self, st, x_prev, y); st[4].append(sg)
+        r = st[2][-1]; st[6] = 0.02 * y + (1 - 0.02) * st[6]
+        st[5] = (0 if r == 0 else (1 if r > 0 else -1) * (2 if abs(r) > 1.0 else 1)) * 10 + (1 if y > st[6] else -1)
     def fit(self, X, y):
         X = np.asarray(X, float); y = np.asarray(y, float); d = np.abs(np.diff(y[:200])) if len(y) > 2 else np.ones(1)
         floor = max(1e-12, 1e-10 * float(np.mean(np.abs(y)))); s0 = max(float(np.mean(d)), floor)
@@ -345,30 +412,62 @@ class LevPool(ScaledPool):
         self.st = [X[0, 0], s0, [], floor, [], 0, X[0, 0]]
         for i in range(len(y)): self._step(self.st, X[i, 0], y[i])
         self.st[2] = self.st[2][-self.POOL:]; self.st[4] = self.st[4][-self.POOL:]; return self
-    def _z(self, st):
-        z = np.asarray(st[2][-self.POOL:]); g = np.asarray(st[4][-self.POOL:]); m = g == st[5]
-        return z[m] if st[5] != 0 and m.sum() >= self.MINC else z
-    def _cp(self): return [self.st[0], self.st[1], list(self.st[2]), self.st[3], list(self.st[4]), self.st[5], self.st[6]]
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); st = self._cp(); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        X = np.asarray(X, float); n = len(X)
+        anc_prev, s, floor, cur_g, lev = self.st[0], self.st[1], self.st[3], self.st[5], self.st[6]
+        rq = RegimeRollingQuantile(self.st[2], self.st[4], self.POOL)
+        lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5); a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
+        cap_vol = self._CAP_VOL
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = self._z(st)
-            ql, qh, qm = self._q(st, [self.alpha / 2, 1 - self.alpha / 2, 0.5]); lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            ql, qh, qm = rq.shrunk_quantiles(cur_g, qs, self.MINQ)
+            lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
+            if i + 1 < n:
+                sg = cur_g; y_next = float(X[i + 1, 0]); r = y_next - anc; v = r / sc
+                zv = 12.0 if v > 12.0 else (-12.0 if v < -12.0 else v)
+                rq.push(zv, sg)
+                ar = abs(r)
+                if cap_vol:
+                    cap = 4.0 * sc
+                    if ar > cap: ar = cap
+                s = lam * ar + oml * s; anc_prev = anc
+                lev = 0.02 * y_next + 0.98 * lev
+                cur_g = (0 if zv == 0 else (1 if zv > 0 else -1) * (2 if abs(zv) > 1.0 else 1)) * 10 + (1 if y_next > lev else -1)
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); st = self._cp()
-        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n); qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        X = np.asarray(X, float); n = len(X); K = len(alphas)
+        anc_prev, s, floor, cur_g, lev = self.st[0], self.st[1], self.st[3], self.st[5], self.st[6]
+        rq = RegimeRollingQuantile(self.st[2], self.st[4], self.POOL)
+        lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        a = self.a; oma = 1.0 - a; lam = self.LAM; oml = 1.0 - lam
+        cap_vol = self._CAP_VOL
         for i in range(n):
-            anc = self.a * X[i, 0] + (1 - self.a) * st[0]; sc = max(st[1], st[3]); z = self._z(st)
-            q = self._q(st, qs); lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
-            if i + 1 < n: self._step(st, X[i, 0], X[i + 1, 0])
+            xi = float(X[i, 0]); anc = a * xi + oma * anc_prev; sc = s if s > floor else floor
+            q = rq.shrunk_quantiles(cur_g, qs, self.MINQ)
+            lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
+            if i + 1 < n:
+                sg = cur_g; y_next = float(X[i + 1, 0]); r = y_next - anc; v = r / sc
+                zv = 12.0 if v > 12.0 else (-12.0 if v < -12.0 else v)
+                rq.push(zv, sg)
+                ar = abs(r)
+                if cap_vol:
+                    cap = 4.0 * sc
+                    if ar > cap: ar = cap
+                s = lam * ar + oml * s; anc_prev = anc
+                lev = 0.02 * y_next + 0.98 * lev
+                cur_g = (0 if zv == 0 else (1 if zv > 0 else -1) * (2 if abs(zv) > 1.0 else 1)) * 10 + (1 if y_next > lev else -1)
         return lo, hi, pt
-
+    def update(self, X, y):
+        X = np.asarray(X, float); y = np.asarray(y, float).ravel()
+        for i in range(len(y)): self._step(self.st, X[i, 0], y[i])
+        self.st[2] = self.st[2][-self.POOL:]; self.st[4] = self.st[4][-self.POOL:]
 
 
 class RobLevPool(LevPool):
     """Adaptive conformal residual pool."""
+    _CAP_VOL = True
     def _step(self, st, x_prev, y):
         sg = st[5]
         anc = self.a * x_prev + (1.0 - self.a) * st[0]; r = y - anc
@@ -382,7 +481,9 @@ class RobLevPool(LevPool):
         st[4].append(sg); st[6] = 0.02 * y + 0.98 * st[6]
         st[5] = (0 if z == 0 else (1 if z > 0 else -1) * (2 if abs(z) > 1.0 else 1)) * 10 + (1 if y > st[6] else -1)
 
+
 RB_A = (1.0, 0.15)
+
 
 class PatternKNNPool(ScaledPool):
     """Adaptive conformal residual pool."""
@@ -402,13 +503,14 @@ class PatternKNNPool(ScaledPool):
             s = self.LAM * (cap if ar > cap else ar) + (1.0 - self.LAM) * s
         self.st = [float(hist[-1]), s, list(z[-self.POOL:]), floor]
         return self
-    def _q_knn(self, st, qs):
-        z = np.asarray(st[2][-self.POOL:], dtype=np.float64); qa = np.quantile(z, qs)
-        n = len(z); w = self.W
+    def _q_knn_fast(self, z_view, rq, wts, qs):
+        qa = rq.quantiles(qs)
+        n = len(z_view); w = self.W
         if n < w + 25: return qa
-        M = n - w; wins = np.lib.stride_tricks.sliding_window_view(z[:-1], w)
-        targets = z[w:]; cur = z[-w:]
-        dists = (np.abs(wins - cur[None, :]) * np.linspace(0.6, 1.4, w)[None, :]).sum(axis=1)
+        M = n - w
+        wins = np.lib.stride_tricks.sliding_window_view(z_view[:-1], w)
+        targets = z_view[w:]; cur = z_view[-w:]
+        dists = np.abs(wins - cur) @ wts
         k = min(self.K, M); idx = np.argpartition(dists, k - 1)[:k]
         zk = targets[idx]; dk = dists[idx]
         med_d = float(np.median(dk))
@@ -417,7 +519,7 @@ class PatternKNNPool(ScaledPool):
             cdf = np.cumsum(ws); cdf = (cdf - 0.5 * ws) / cdf[-1]
             q_knn = np.interp(qs, cdf, zs)
         else:
-            q_knn = np.quantile(zk, qs)
+            q_knn = _lerp_sorted(sorted(zk.tolist()), qs)
         wt = k / (k + self.SHK)
         return wt * q_knn + (1.0 - wt) * qa
     def _step_k(self, st, y_val):
@@ -426,29 +528,54 @@ class PatternKNNPool(ScaledPool):
         st[2].append(zv); ar = abs(r); cap = 4.0 * sc
         st[1] = self.LAM * (cap if ar > cap else ar) + (1.0 - self.LAM) * st[1]
         st[0] = float(y_val)
-    def _cp(self): return [self.st[0], self.st[1], list(self.st[2]), self.st[3]]
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); st = self._cp(); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        X = np.asarray(X, float); n = len(X)
+        last_y, s, floor = self.st[0], self.st[1], self.st[3]
+        init_z = self.st[2][-self.POOL:]; n0 = len(init_z)
+        z_buf = np.empty(n0 + n, dtype=np.float64); z_buf[:n0] = init_z; cur_len = n0
+        rq = RollingQuantile(init_z, self.POOL); wts = np.linspace(0.6, 1.4, self.W)
+        lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5); lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = float(X[i, 0]); sc = max(st[1], st[3])
-            ql, qh, qm = self._q_knn(st, [self.alpha / 2, 1 - self.alpha / 2, 0.5])
+            anc = float(X[i, 0]); sc = s if s > floor else floor
+            z_view = z_buf[max(0, cur_len - self.POOL):cur_len]
+            ql, qh, qm = self._q_knn_fast(z_view, rq, wts, qs)
             lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
-            if i + 1 < n: self._step_k(st, float(X[i + 1, 0]))
+            if i + 1 < n:
+                y_val = float(X[i + 1, 0]); r = y_val - last_y; v = r / sc
+                zv = 50.0 if v > 50.0 else (-50.0 if v < -50.0 else v)
+                z_buf[cur_len] = zv; cur_len += 1; rq.push(zv)
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s; last_y = y_val
         return PredictionInterval(lower=lo, upper=hi, point=pt)
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); st = self._cp()
+        X = np.asarray(X, float); n = len(X); K = len(alphas)
+        last_y, s, floor = self.st[0], self.st[1], self.st[3]
+        init_z = self.st[2][-self.POOL:]; n0 = len(init_z)
+        z_buf = np.empty(n0 + n, dtype=np.float64); z_buf[:n0] = init_z; cur_len = n0
+        rq = RollingQuantile(init_z, self.POOL); wts = np.linspace(0.6, 1.4, self.W)
         lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
-        qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        lam = self.LAM; oml = 1.0 - lam
         for i in range(n):
-            anc = float(X[i, 0]); sc = max(st[1], st[3]); q = self._q_knn(st, qs)
+            anc = float(X[i, 0]); sc = s if s > floor else floor
+            z_view = z_buf[max(0, cur_len - self.POOL):cur_len]
+            q = self._q_knn_fast(z_view, rq, wts, qs)
             lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
-            if i + 1 < n: self._step_k(st, float(X[i + 1, 0]))
+            if i + 1 < n:
+                y_val = float(X[i + 1, 0]); r = y_val - last_y; v = r / sc
+                zv = 50.0 if v > 50.0 else (-50.0 if v < -50.0 else v)
+                z_buf[cur_len] = zv; cur_len += 1; rq.push(zv)
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s; last_y = y_val
         return lo, hi, pt
     def update(self, X, y):
         for val in np.asarray(y, float).ravel(): self._step_k(self.st, float(val))
         self.st[2] = self.st[2][-self.POOL:]
 
+
 PKNN_ON = True
+
 
 class LogHoltRobPool(ScaledPool):
     """Adaptive conformal residual pool."""
@@ -477,30 +604,54 @@ class LogHoltRobPool(ScaledPool):
         self.st = [lx0, b0, s0, [], floor]
         for i in range(len(ly)): self._step_lh(self.st, float(ly[i]))
         self.st[3] = self.st[3][-self.POOL:]; return self
-    def _cp(self): return [self.st[0], self.st[1], self.st[2], list(self.st[3]), self.st[4]]
     def _safe_exp(self, v): return np.exp(np.clip(v, -50.0, 50.0))
     def predict(self, X):
-        X = np.asarray(X, float); n = len(X); st = self._cp(); lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        X = np.asarray(X, float); n = len(X)
+        l_st, b_st, s, floor = self.st[0], self.st[1], self.st[2], self.st[4]
+        rq = RollingQuantile(self.st[3], self.POOL)
+        lo = np.empty(n); hi = np.empty(n); pt = np.empty(n)
+        qs = (self.alpha / 2, 1 - self.alpha / 2, 0.5)
+        a = self.a; oma = 1.0 - a; b_p = self.b; omb = 1.0 - b_p; phi = self.phi; lam = self.LAM; oml = 1.0 - lam; eps = self._eps
         for i in range(n):
-            anc = st[0] + self.phi * st[1]; sc = max(st[2], st[4]); z = np.asarray(st[3][-self.POOL:])
-            ql, qh, qm = np.quantile(z, [self.alpha / 2, 1 - self.alpha / 2, 0.5])
+            anc = l_st + phi * b_st; sc = s if s > floor else floor
+            ql, qh, qm = rq.quantiles(qs)
             lo[i], hi[i], pt[i] = anc + sc * ql, anc + sc * qh, anc + sc * qm
-            if i + 1 < n: self._step_lh(st, float(np.log(max(float(X[i + 1, 0]), self._eps))))
+            if i + 1 < n:
+                ly = float(np.log(max(float(X[i + 1, 0]), eps)))
+                r = ly - anc; v = r / sc
+                rq.push(50.0 if v > 50.0 else (-50.0 if v < -50.0 else v))
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s
+                nl = a * ly + oma * anc
+                b_st = b_p * (nl - l_st) + omb * phi * b_st
+                l_st = nl
         return PredictionInterval(lower=self._safe_exp(lo), upper=self._safe_exp(hi), point=self._safe_exp(pt))
     def predict_multi(self, X, alphas):
-        X = np.asarray(X, float); n = len(X); K = len(alphas); st = self._cp()
+        X = np.asarray(X, float); n = len(X); K = len(alphas)
+        l_st, b_st, s, floor = self.st[0], self.st[1], self.st[2], self.st[4]
+        rq = RollingQuantile(self.st[3], self.POOL)
         lo = np.empty((K, n)); hi = np.empty((K, n)); pt = np.empty(n)
-        qs = [a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5]
+        qs = tuple([a / 2 for a in alphas] + [1 - a / 2 for a in alphas] + [0.5])
+        a = self.a; oma = 1.0 - a; b_p = self.b; omb = 1.0 - b_p; phi = self.phi; lam = self.LAM; oml = 1.0 - lam; eps = self._eps
         for i in range(n):
-            anc = st[0] + self.phi * st[1]; sc = max(st[2], st[4]); z = np.asarray(st[3][-self.POOL:])
-            q = np.quantile(z, qs)
+            anc = l_st + phi * b_st; sc = s if s > floor else floor
+            q = rq.quantiles(qs)
             lo[:, i], hi[:, i], pt[i] = anc + sc * q[:K], anc + sc * q[K:2 * K], anc + sc * q[-1]
-            if i + 1 < n: self._step_lh(st, float(np.log(max(float(X[i + 1, 0]), self._eps))))
+            if i + 1 < n:
+                ly = float(np.log(max(float(X[i + 1, 0]), eps)))
+                r = ly - anc; v = r / sc
+                rq.push(50.0 if v > 50.0 else (-50.0 if v < -50.0 else v))
+                ar = abs(r); cap = 4.0 * sc
+                s = lam * (cap if ar > cap else ar) + oml * s
+                nl = a * ly + oma * anc
+                b_st = b_p * (nl - l_st) + omb * phi * b_st
+                l_st = nl
         return self._safe_exp(lo), self._safe_exp(hi), self._safe_exp(pt)
     def update(self, X, y):
         for val in np.asarray(y, float).ravel():
             self._step_lh(self.st, float(np.log(max(float(val), self._eps))))
         self.st[3] = self.st[3][-self.POOL:]
+
 
 LH_ON = True
 KL_A = (1.0, 0.15,)
@@ -508,6 +659,12 @@ KC_A = (1.0, 0.5, 0.15, 0.05,)
 
 
 def _raw(mode): return mode in ("ar", "ar_v", "qr", "qr8", "gbq") or mode.startswith("sc") or mode.startswith("kc") or mode.startswith("kl") or mode.startswith("rb") or mode == "lh" or mode in ("pknn", "pknn4", "pknn2")
+
+
+def _clone_val_model(mdl):
+    if hasattr(mdl, "_clone_for_eval"):
+        return mdl._clone_for_eval()
+    return copy.deepcopy(mdl)
 
 
 class CSPUltraEngine(CSPAutoACF):
@@ -529,20 +686,36 @@ class CSPUltraEngine(CSPAutoACF):
         if self._mk_mode == "pknn2": p2 = PatternKNNPool(alpha, 1.0); p2.W = 2; p2.K = 35; p2.SHK = 12; return p2
         return CSPAutoACF._make(self, season, alpha)
     def _score(self, mode, season, X, y, v):
-        if FAST_SCORE and (mode.startswith("ewm") or mode.startswith("sc") or mode.startswith("kc") or mode.startswith("kl") or mode.startswith("rb") or mode in ("pknn", "pknn4", "pknn2") or mode in ("ar", "ar_v", "gbq")):
-            Xt, yt, bt = self._target(mode, X, y); n = len(yt); a0 = n - v
-            self._mk_mode = mode
-            try: mdl = self._make(season, VAL_ALPHAS[0])
-            finally: self._mk_mode = "level"
-            mdl.fit(Xt[:a0], yt[:a0]); K = len(VAL_ALPHAS); lo = np.empty((K, v)); hi = np.empty((K, v)); pt = np.empty(v)
-            for s in range(0, v, self.val_batch):
-                e = min(s + self.val_batch, v); Xb, yb = Xt[a0 + s:a0 + e], yt[a0 + s:a0 + e]
-                lo[:, s:e], hi[:, s:e], pt[s:e] = mdl.predict_multi(Xb, VAL_ALPHAS); mdl.update(Xb, yb)
+        Xt, yt, bt = self._target(mode, X, y); n = len(yt); a0 = n - v
+        self._mk_mode = mode
+        try: mdl = self._make(season, VAL_ALPHAS[0])
+        finally: self._mk_mode = "level"
+        mdl.fit(Xt[:a0], yt[:a0])
+        cache = getattr(self, "_val_cache", None)
+        if cache is not None:
+            cache[(mode, season, v)] = (_clone_val_model(mdl), Xt, yt, bt)
+        if FAST_SCORE and hasattr(mdl, "predict_multi"):
+            col0 = self.lag1_col if mode in ("level", "diff") else 0
+            if v <= 1 or np.array_equal(Xt[a0 + 1 : a0 + v, col0], yt[a0 : a0 + v - 1]):
+                lo, hi, pt = mdl.predict_multi(Xt[a0 : a0 + v], VAL_ALPHAS)
+            else:
+                K = len(VAL_ALPHAS); lo = np.empty((K, v)); hi = np.empty((K, v)); pt = np.empty(v)
+                for s in range(0, v, self.val_batch):
+                    e = min(s + self.val_batch, v); Xb, yb = Xt[a0 + s:a0 + e], yt[a0 + s:a0 + e]
+                    lo[:, s:e], hi[:, s:e], pt[s:e] = mdl.predict_multi(Xb, VAL_ALPHAS); mdl.update(Xb, yb)
             b = bt[a0:]
             return _wis(y[a0:], lo + b, hi + b, pt + b, VAL_ALPHAS)
-        self._mk_mode = mode
-        try: return CSPAutoACF._score(self, mode, season, X, y, v)
-        finally: self._mk_mode = "level"
+        models = [copy.deepcopy(mdl) for _ in VAL_ALPHAS]
+        for k, a in enumerate(VAL_ALPHAS): models[k].alpha = a
+        lo = np.empty((len(VAL_ALPHAS), v)); hi = np.empty((len(VAL_ALPHAS), v)); pt = np.empty(v)
+        for s in range(0, v, self.val_batch):
+            e = min(s + self.val_batch, v); Xb, yb = Xt[a0 + s:a0 + e], yt[a0 + s:a0 + e]
+            for k, m_i in enumerate(models):
+                pi = m_i.predict(Xb); lo[k, s:e], hi[k, s:e] = pi.lower, pi.upper
+                if k == 0: pt[s:e] = pi.point
+            for m_i in models: m_i.update(Xb, yb)
+        b = bt[a0:]
+        return _wis(y[a0:], lo + b, hi + b, pt + b, VAL_ALPHAS)
 
     def _target(self, mode, X, y):
         if mode in ("level", "diff"):
@@ -565,77 +738,88 @@ class CSPUltraEngine(CSPAutoACF):
             self.__dict__.pop("mate_", None); self.__dict__.pop("_last", None); proto = copy.deepcopy(self)
         m = int(X.shape[1]) if isinstance(self.seasonal_period, str) and X.shape[1] >= 2 else (1 if isinstance(self.seasonal_period, str) else int(self.seasonal_period))
         v = int(min(self.val_max, h // 5)); scores = {}
-        if v >= 20 and forced is None:
-            for mode in self._modes(X):
-                for c in ([1] if mode.startswith("ewm") or _raw(mode) else self._candidates(m, h - v)):
-                    try: scores[(mode, c)] = self._score(mode, c, X, y, v)
-                    except Exception: scores[(mode, c)] = np.inf
-        elif h >= 18 and forced is None:
-            acf1_s = float(np.corrcoef(y[:-1], y[1:])[0, 1]) if np.std(y[:-1]) > 0 and np.std(y[1:]) > 0 else 0.0
-            if np.isfinite(acf1_s) and acf1_s >= 0.65:
-                v = max(6, min(h // 3, 20))
-                old_vb = self.val_batch; self.val_batch = 1
-                try:
-                    short_modes = ["level"] + (["diff"] if X.shape[1] >= 2 else []) + ["ewm0.5", "ewm0.15", "sc1.0", "sc0.5", "sc0.15", "rb1.0", "rb0.15", "lh", "pknn4", "pknn2", "kl1.0"]
-                    for mode in short_modes:
-                        for c in ([1] if mode.startswith("ewm") or _raw(mode) else self._candidates(m, h - v)):
-                            try: scores[(mode, c)] = self._score(mode, c, X, y, v)
-                            except Exception: scores[(mode, c)] = np.inf
-                    if ("level", m) not in scores and h - v >= m + 4:
-                        try: scores[("level", m)] = self._score("level", m, X, y, v)
-                        except Exception: pass
-                finally:
-                    self.val_batch = old_vb
-                def_sc = scores.get(("level", m), scores.get(("level", 1), np.inf))
-                if np.isfinite(def_sc):
-                    for k_s in list(scores.keys()):
-                        if k_s != ("level", m) and scores[k_s] > 0.78 * def_sc:
-                            scores[k_s] = np.inf
-                else:
-                    scores.clear()
-        if ("ar", 1) in scores or ("qr", 1) in scores or ("qr8", 1) in scores or ("gbq", 1) in scores:
-            d = np.diff(y[:h - v]); flat = float(np.mean(np.abs(d) <= 1e-9 * (np.abs(y).max() + 1e-12))) if len(d) else 1.0
-            rest = [s for k, s in scores.items() if k[0] not in ("ar", "ar_v", "qr", "qr8", "gbq")]
-            for g in ("ar", "qr", "qr8", "gbq"):
-                if (g, 1) in scores and (flat >= AR_MAX_FLAT or (rest and scores[(g, 1)] > AR_MARGIN * min(rest))): scores[(g, 1)] = np.inf
-        if forced is not None:
-            mode, season = forced
-        elif scores and np.isfinite(min(scores.values())):
-            mode, season = min(scores, key=lambda k: (scores[k], k[1], k[0] != "level"))
-        else:
-            mode, season = "level", m
-        self.mode_ = mode
-        self.choice_ = {"mode": mode, "season": int(season), "declared": int(m), "val_points": v,
-                        "scores": {f"{k[0]}_{k[1]}": float(s) for k, s in scores.items()}}
-        Xt, yt, bt = self._target(mode, X, y)
-        self._mk_mode = mode; self.inner = self._make(season, self.alpha); self._mk_mode = "level"
-        self.inner.fit(Xt, yt); self._is_fitted = True
-        self._b_last = float(bt[-1]) if mode.startswith("ewm") else 0.0
-        self.cal_ = {}; self._v = 0
-        if CAL_ON and v >= 50 and (scores or forced is not None):
-            try: self.cal_ = self._tail_cov(mode, season, X, y, v, (GRID_OUT if OUTER_CAL else ()) + GRID); self._v = v
-            except Exception: self.cal_ = {}
-        def _fam(md_):
-            if md_ in ("level", "diff"): return "base"
-            if md_.startswith("ewm"): return "ewm"
-            if md_ in ("ar", "qr", "qr8", "gbq"): return "reg"
-            if md_ in ("pknn", "pknn4", "pknn2"): return "knn"
-            if md_ == "lh": return "lh"
-            if md_.startswith("fg"): return "fin"
-            return "vol"
-        self.mate_ = None; self._mate_w = 0.5
-        if proto is not None and np.isfinite(scores.get((mode, season), np.inf)):
-            w_sc = scores[(mode, season)]; w_fam = _fam(mode)
-            alt_div = [(sc, k[1], k) for k, sc in scores.items() if _fam(k[0]) != w_fam and np.isfinite(sc) and sc <= 1.04 * w_sc]
-            alt_any = [(sc, k[1], k) for k, sc in scores.items() if k[0] != mode and np.isfinite(sc) and sc <= COMB_MARGIN * w_sc]
-            pick = min(alt_div) if alt_div else (min(alt_any) if alt_any else None)
-            if pick is not None:
-                try:
-                    proto._force = pick[2]; proto.fit(X_train, y_train); self.mate_ = proto
-                    self.choice_["mate"] = f"{proto._force[0]}_{proto._force[1]}"
-                    m_sc = pick[0]
-                    self._mate_w = float(np.clip(w_sc / (w_sc + m_sc), 0.35, 0.5)) if (w_sc > 0 and m_sc > 0) else 0.5
-                except Exception: self.mate_ = None
+        own_cache = forced is None
+        if own_cache:
+            self._val_cache = {}
+        try:
+            if v >= 20 and forced is None:
+                cands_base = self._candidates(m, h - v)
+                for mode in self._modes(X):
+                    for c in ([1] if mode.startswith("ewm") or _raw(mode) else cands_base):
+                        try: scores[(mode, c)] = self._score(mode, c, X, y, v)
+                        except Exception: scores[(mode, c)] = np.inf
+            elif h >= 18 and forced is None:
+                acf1_s = float(np.corrcoef(y[:-1], y[1:])[0, 1]) if np.std(y[:-1]) > 0 and np.std(y[1:]) > 0 else 0.0
+                if np.isfinite(acf1_s) and acf1_s >= 0.65:
+                    v = max(6, min(h // 3, 20))
+                    old_vb = self.val_batch; self.val_batch = 1
+                    try:
+                        cands_short = self._candidates(m, h - v)
+                        short_modes = ["level"] + (["diff"] if X.shape[1] >= 2 else []) + ["ewm0.5", "ewm0.15", "sc1.0", "sc0.5", "sc0.15", "rb1.0", "rb0.15", "lh", "pknn4", "pknn2", "kl1.0"]
+                        for mode in short_modes:
+                            for c in ([1] if mode.startswith("ewm") or _raw(mode) else cands_short):
+                                try: scores[(mode, c)] = self._score(mode, c, X, y, v)
+                                except Exception: scores[(mode, c)] = np.inf
+                        if ("level", m) not in scores and h - v >= m + 4:
+                            try: scores[("level", m)] = self._score("level", m, X, y, v)
+                            except Exception: pass
+                    finally:
+                        self.val_batch = old_vb
+                    def_sc = scores.get(("level", m), scores.get(("level", 1), np.inf))
+                    if np.isfinite(def_sc):
+                        for k_s in list(scores.keys()):
+                            if k_s != ("level", m) and scores[k_s] > 0.78 * def_sc:
+                                scores[k_s] = np.inf
+                    else:
+                        scores.clear()
+            if ("ar", 1) in scores or ("qr", 1) in scores or ("qr8", 1) in scores or ("gbq", 1) in scores:
+                d = np.diff(y[:h - v]); flat = float(np.mean(np.abs(d) <= 1e-9 * (np.abs(y).max() + 1e-12))) if len(d) else 1.0
+                rest = [s for k, s in scores.items() if k[0] not in ("ar", "ar_v", "qr", "qr8", "gbq")]
+                for g in ("ar", "qr", "qr8", "gbq"):
+                    if (g, 1) in scores and (flat >= AR_MAX_FLAT or (rest and scores[(g, 1)] > AR_MARGIN * min(rest))): scores[(g, 1)] = np.inf
+            if forced is not None:
+                mode, season = forced
+            elif scores and np.isfinite(min(scores.values())):
+                mode, season = min(scores, key=lambda k: (scores[k], k[1], k[0] != "level"))
+            else:
+                mode, season = "level", m
+            self.mode_ = mode
+            self.choice_ = {"mode": mode, "season": int(season), "declared": int(m), "val_points": v,
+                            "scores": {f"{k[0]}_{k[1]}": float(s) for k, s in scores.items()}}
+            Xt, yt, bt = self._target(mode, X, y)
+            self._mk_mode = mode; self.inner = self._make(season, self.alpha); self._mk_mode = "level"
+            self.inner.fit(Xt, yt); self._is_fitted = True
+            self._b_last = float(bt[-1]) if mode.startswith("ewm") else 0.0
+            self.cal_ = {}; self._v = 0
+            if CAL_ON and v >= 50 and (scores or forced is not None):
+                try: self.cal_ = self._tail_cov(mode, season, X, y, v, (GRID_OUT if OUTER_CAL else ()) + GRID); self._v = v
+                except Exception: self.cal_ = {}
+            def _fam(md_):
+                if md_ in ("level", "diff"): return "base"
+                if md_.startswith("ewm"): return "ewm"
+                if md_ in ("ar", "qr", "qr8", "gbq"): return "reg"
+                if md_ in ("pknn", "pknn4", "pknn2"): return "knn"
+                if md_ == "lh": return "lh"
+                if md_.startswith("fg"): return "fin"
+                return "vol"
+            self.mate_ = None; self._mate_w = 0.5
+            if proto is not None and np.isfinite(scores.get((mode, season), np.inf)):
+                w_sc = scores[(mode, season)]; w_fam = _fam(mode)
+                alt_div = [(sc, k[1], k) for k, sc in scores.items() if _fam(k[0]) != w_fam and np.isfinite(sc) and sc <= 1.04 * w_sc]
+                alt_any = [(sc, k[1], k) for k, sc in scores.items() if k[0] != mode and np.isfinite(sc) and sc <= COMB_MARGIN * w_sc]
+                pick = min(alt_div) if alt_div else (min(alt_any) if alt_any else None)
+                if pick is not None:
+                    try:
+                        proto._force = pick[2]; proto._val_cache = self._val_cache
+                        proto.fit(X_train, y_train); proto.__dict__.pop("_val_cache", None)
+                        self.mate_ = proto
+                        self.choice_["mate"] = f"{proto._force[0]}_{proto._force[1]}"
+                        m_sc = pick[0]
+                        self._mate_w = float(np.clip(w_sc / (w_sc + m_sc), 0.35, 0.5)) if (w_sc > 0 and m_sc > 0) else 0.5
+                    except Exception: self.mate_ = None
+        finally:
+            if own_cache:
+                self.__dict__.pop("_val_cache", None)
         return self
 
     def _ewm_rows(self, X):
@@ -697,13 +881,26 @@ class CSPUltraEngine(CSPAutoACF):
         Xt, b = self._ewm_rows(X); self.inner.update(Xt, y - b); self._b_last = float(b[-1])
 
     def _tail_cov(self, mode, season, X, y, v, alphas):
-        Xt, yt, bt = self._target(mode, X, y); n = len(yt); a0 = n - v
-        self._mk_mode = mode; base = self._make(season, alphas[0]); self._mk_mode = "level"; base.fit(Xt[:a0], yt[:a0])
+        cache = getattr(self, "_val_cache", None)
+        entry = cache.get((mode, season, v)) if cache is not None else None
+        if entry is not None:
+            cached_mdl, Xt, yt, bt = entry
+            base = _clone_val_model(cached_mdl)
+            base.alpha = alphas[0]
+        else:
+            Xt, yt, bt = self._target(mode, X, y)
+            self._mk_mode = mode; base = self._make(season, alphas[0]); self._mk_mode = "level"; base.fit(Xt[:len(yt) - v], yt[:len(yt) - v])
+        n = len(yt); a0 = n - v
         if FAST_SCORE and hasattr(base, "predict_multi"):
-            hit = np.zeros(len(alphas))
-            for s in range(0, v, self.val_batch):
-                e = min(s + self.val_batch, v); Xb, yb = Xt[a0 + s:a0 + e], yt[a0 + s:a0 + e]
-                lo, hi, _ = base.predict_multi(Xb, alphas); hit += np.sum((yb >= lo) & (yb <= hi), axis=1); base.update(Xb, yb)
+            col0 = self.lag1_col if mode in ("level", "diff") else 0
+            if v <= 1 or np.array_equal(Xt[a0 + 1 : a0 + v, col0], yt[a0 : a0 + v - 1]):
+                lo, hi, _ = base.predict_multi(Xt[a0 : a0 + v], alphas)
+                hit = np.sum((yt[a0 : a0 + v] >= lo) & (yt[a0 : a0 + v] <= hi), axis=1)
+            else:
+                hit = np.zeros(len(alphas))
+                for s in range(0, v, self.val_batch):
+                    e = min(s + self.val_batch, v); Xb, yb = Xt[a0 + s:a0 + e], yt[a0 + s:a0 + e]
+                    lo, hi, _ = base.predict_multi(Xb, alphas); hit += np.sum((yb >= lo) & (yb <= hi), axis=1); base.update(Xb, yb)
             return dict(zip(alphas, hit / v))
         models = [copy.deepcopy(base) for _ in alphas]
         for k, a in enumerate(alphas): models[k].alpha = a

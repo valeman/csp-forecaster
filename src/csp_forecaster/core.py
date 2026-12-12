@@ -637,12 +637,11 @@ class ConformalSeasonalPool:
         # cumulative recency weights used for inverse-CDF sampling.
         phase_cache: Dict[int, "tuple[np.ndarray, Optional[np.ndarray]]"] = {}
         if n_pool > 0 and m > 1:
-            ar = np.arange(T)
             for h in range(min(H, m)):
                 pos = (T + h) % m
                 if pos in phase_cache:
                     continue
-                idx = np.where(ar % m == pos)[0]
+                idx = np.arange(pos, T, m)
                 if len(idx) >= 2:
                     pool = self.history[idx]
                     if self.exp_lambda > 0:
@@ -685,6 +684,133 @@ class ConformalSeasonalPool:
             samples[h, :] = row[:n_samples]
 
         return self._finalize(samples, alpha, quantile_levels, pw, residuals)
+
+    def _predict_fast_1step_batch(
+        self,
+        full_hist: np.ndarray,
+        start_t: int,
+        n_steps: int,
+        seasonal_period: int,
+        max_history: Optional[int],
+        taus: np.ndarray,
+        n_samples: int,
+    ) -> np.ndarray:
+        """Bit-exact batched 1-step-ahead quantile forecast across ``n_steps`` rolling origins.
+
+        Preserves the exact RNG draw order of sequential ``fit(hist_i) + _predict_fast(H=1)``
+        calls while eliminating per-step array allocations, modulo scans, and repeated
+        ``np.quantile`` dispatch overhead. Returns shape ``(len(taus), n_steps)``.
+        """
+        m_given = max(1, int(seasonal_period))
+        rng = self._rng
+        samples = np.empty((n_steps, n_samples), dtype=np.float64)
+
+        # Precompute m-lag differences once across full_hist for O(1) residual slicing
+        full_len = full_hist.shape[0]
+        diffs_m = full_hist[m_given:] - full_hist[:-m_given] if full_len > m_given else None
+        diffs_1 = np.diff(full_hist) if full_len > 1 else None
+
+        # Cache cumulative recency weights by pool length k (depends only on k, m, exp_lambda)
+        cumw_cache: Dict[int, np.ndarray] = {}
+        step_mult = float(m_given if self.decay_unit == "step" else 1)
+
+        for i in range(n_steps):
+            end = start_t + i
+            start = max(0, end - max_history) if max_history is not None else 0
+            T = end - start
+            hist = full_hist[start:end]
+
+            eff_m = (
+                1
+                if (
+                    self.short_history_guard
+                    and self.mode != "legacy"
+                    and m_given > 1
+                    and T < m_given
+                )
+                else m_given
+            )
+            if not self.adaptive:
+                pw = self.pool_weight
+            elif eff_m <= 1:
+                pw = 0.0
+            elif T / eff_m < 3:
+                pw = min(self.pool_weight, 0.3)
+            else:
+                pw = self.pool_weight
+
+            n_pool = int(n_samples * pw) if eff_m > 1 else 0
+            nc_h = n_samples - n_pool
+            row = samples[i]
+            filled = 0
+
+            if n_pool > 0 and eff_m > 1:
+                pos = T % eff_m
+                pool = hist[pos::eff_m]
+                k = pool.size
+                if k >= 2:
+                    if self.exp_lambda > 0:
+                        cumw = cumw_cache.get(k)
+                        if cumw is None:
+                            ages = np.arange(k - 1, -1, -1, dtype=np.float64) * step_mult
+                            w = np.exp(-self.exp_lambda * ages)
+                            cumw = np.cumsum(w / w.sum())
+                            cumw_cache[k] = cumw
+                        picks = np.searchsorted(cumw, rng.random(n_pool))
+                        np.clip(picks, 0, k - 1, out=picks)
+                        row[:n_pool] = pool[picks]
+                    else:
+                        row[:n_pool] = pool[rng.integers(0, k, n_pool)]
+                    filled = n_pool
+                else:
+                    nc_h += n_pool
+
+            if nc_h > 0:
+                n_cal = max(int(T * self.cal_fraction), eff_m + 1)
+                if n_cal > T:
+                    n_cal = T
+                cal_start = end - n_cal
+
+                if self.residual_mode == "h_step":
+                    if n_cal - eff_m >= self.MIN_RESIDUALS:
+                        if eff_m == m_given and diffs_m is not None:
+                            res_h = diffs_m[cal_start : end - eff_m]
+                        elif eff_m == 1 and diffs_1 is not None:
+                            res_h = diffs_1[cal_start : end - 1]
+                        else:
+                            cal = hist[T - n_cal :]
+                            res_h = cal[eff_m:] - cal[:-eff_m]
+                    else:
+                        self.history = hist
+                        self.seasonal_period = eff_m
+                        res_h = self._residuals_lag(eff_m)
+                else:
+                    if eff_m > 1 and n_cal > eff_m:
+                        if eff_m == m_given and diffs_m is not None:
+                            res_h = diffs_m[cal_start : end - eff_m]
+                        else:
+                            cal = hist[T - n_cal :]
+                            res_h = cal[eff_m:] - cal[:-eff_m]
+                    elif n_cal > 1 and diffs_1 is not None:
+                        res_h = diffs_1[cal_start : end - 1]
+                    else:
+                        res_h = np.array([0.0])
+
+                mu = hist[T - eff_m] if (eff_m > 1 and T >= eff_m) else hist[-1]
+                row[filled : filled + nc_h] = mu + res_h[rng.integers(0, res_h.size, nc_h)]
+                filled += nc_h
+
+            if filled == 0:
+                row.fill(hist[-1])
+
+        if self.orientation:
+            eval_taus = np.asarray(
+                [self._oriented_index(float(t), n_samples) for t in taus],
+                dtype=np.float64,
+            )
+        else:
+            eval_taus = np.asarray(taus, dtype=np.float64)
+        return _batched_quantile(samples, eval_taus)
 
     # ----------------------------------------------------- quantiles + result
     @staticmethod

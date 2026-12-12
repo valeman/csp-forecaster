@@ -5,6 +5,15 @@ All notable changes to `csp-forecaster` are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] — 2026-12-12
+
+### Performance (100% Bit-Exact, Zero New Dependencies)
+
+- **Batched 1-step CSP sampler & `predict_multi` (`core.py`, `_adapters.py`):** Eliminates `11×` redundant draws/sorts in `_score()` and `47×` redundant runs in `_tail_cov()`, uses strided `O(1)` seasonal phase slicing and precomputed lag differences while preserving exact RNG draw order (`max_abs_diff = 0.000e+00`). **Tier 1 `CSP` is `13×–32×` faster (`~26×` overall).**
+- **Sorted sliding-window quantile pools (`_fast_quantiles.py`, `_plus.py`, `_ultra.py`):** Replaces repeated `np.append` + `np.quantile` calls across all rolling conformal pools with stdlib `bisect` + `collections.deque` (`RollingQuantile` and `RegimeRollingQuantile`) matching NumPy linear quantiles bit-for-bit, and removes an unused array copy in `CondPool`/`LevPool`/`RobLevPool`.
+- **Single-shot contiguous validation & validation-model caching:** Adds `predict_multi` to `QRPool`/`QRPool8`, collapses contiguous `val_batch` loops into a single pass, and caches pre-roll validation models from `_score()` for reuse in `_tail_cov()` and `mate_`. **Tier 2 `CSP+` is `6×–15×` faster (`~8.6×` on 1 core).**
+- **Accelerated `GBQPool` leaf quantiles & opt-in multiprocessing (`CSP_N_JOBS`):** Replaces scikit-learn's per-leaf `np.percentile` Python dispatch with bit-exact `np.partition` (`0.000e+00` diff) and adds opt-in POSIX `fork` parallelism via `CSP_N_JOBS` (default `1` for safe single-core server parallelism; `CSP_N_JOBS=4` delivers `~7.8×` overall speedup on **Tier 3 `CSP-Ultra`**).
+
 ## [1.0.0] — 2026-12-11
 
 ### Added

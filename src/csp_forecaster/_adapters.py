@@ -186,6 +186,25 @@ class _CSPBaseAdapter:
             lower = np.asarray(res.lower, dtype=np.float64)
             upper = np.asarray(res.upper, dtype=np.float64)
             point = np.asarray(res.quantiles[0.5], dtype=np.float64)
+        elif self._model is not None and self._model.mode != "legacy":
+            revealed = self._revealed_inside_batch(X_test)
+            full_hist = (
+                np.concatenate([self._history, revealed])
+                if revealed.size
+                else self._history
+            )
+            a = float(self.alpha)
+            taus = np.array([a / 2.0, 1.0 - a / 2.0, 0.5], dtype=np.float64)
+            q = self._model._predict_fast_1step_batch(
+                full_hist,
+                self._history.shape[0],
+                n_steps,
+                self.seasonal_period,
+                self.max_history,
+                taus,
+                self.n_samples,
+            )
+            lower, upper, point = q[0], q[1], q[2]
         else:
             revealed = self._revealed_inside_batch(X_test)
             lower = np.empty(n_steps)
@@ -198,6 +217,55 @@ class _CSPBaseAdapter:
                 point[i] = float(res.quantiles[0.5][0])
         lower, upper = np.minimum(lower, upper), np.maximum(lower, upper)
         return PredictionInterval(lower=lower, upper=upper, point=point)
+
+    def predict_multi(
+        self, X_test: NDArray[np.float64], alphas
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        if not self._is_fitted or self._model is None:
+            raise RuntimeError("Call fit() before predict_multi().")
+        X_arr = np.asarray(X_test)
+        n_steps = 1 if X_arr.ndim == 1 else int(X_arr.shape[0])
+        K = len(alphas)
+        taus = np.array(
+            [float(a) / 2.0 for a in alphas]
+            + [1.0 - float(a) / 2.0 for a in alphas]
+            + [0.5],
+            dtype=np.float64,
+        )
+        if self.horizon_mode != "multi_step" and self._model.mode != "legacy":
+            revealed = self._revealed_inside_batch(X_test)
+            full_hist = (
+                np.concatenate([self._history, revealed])
+                if revealed.size
+                else self._history
+            )
+            q = self._model._predict_fast_1step_batch(
+                full_hist,
+                self._history.shape[0],
+                n_steps,
+                self.seasonal_period,
+                self.max_history,
+                taus,
+                self.n_samples,
+            )
+            lo = np.minimum(q[:K], q[K : 2 * K])
+            hi = np.maximum(q[:K], q[K : 2 * K])
+            return lo, hi, q[-1]
+        # Fallback for multi_step / legacy
+        lo = np.empty((K, n_steps), dtype=np.float64)
+        hi = np.empty((K, n_steps), dtype=np.float64)
+        pt = np.empty(n_steps, dtype=np.float64)
+        a0 = self.alpha
+        try:
+            for k, a in enumerate(alphas):
+                self.alpha = float(a)
+                pi = self.predict(X_test)
+                lo[k], hi[k] = pi.lower, pi.upper
+                if k == 0:
+                    pt = pi.point
+        finally:
+            self.alpha = a0
+        return lo, hi, pt
 
     def update(self, X_new: NDArray[np.float64], y_new: NDArray[np.float64]) -> None:
         if not self._is_fitted:
@@ -278,22 +346,35 @@ class CSPAutoACF:
         a0 = n - v
         base = self._make(season, VAL_ALPHAS[0])
         base.fit(Xt[:a0], yt[:a0])
-        models = [copy.deepcopy(base) for _ in VAL_ALPHAS]
-        for k, a in enumerate(VAL_ALPHAS):
-            models[k].alpha = a
-        lo = np.empty((len(VAL_ALPHAS), v))
-        hi = np.empty((len(VAL_ALPHAS), v))
-        pt = np.empty(v)
-        for s in range(0, v, self.val_batch):
-            e = min(s + self.val_batch, v)
-            Xb, yb = Xt[a0 + s : a0 + e], yt[a0 + s : a0 + e]
-            for k, mdl in enumerate(models):
-                pi = mdl.predict(Xb)
-                lo[k, s:e], hi[k, s:e] = pi.lower, pi.upper
-                if k == 0:
-                    pt[s:e] = pi.point
-            for mdl in models:
-                mdl.update(Xb, yb)
+        if hasattr(base, "predict_multi"):
+            if v <= 1 or np.array_equal(Xt[a0 + 1 : a0 + v, self.lag1_col], yt[a0 : a0 + v - 1]):
+                lo, hi, pt = base.predict_multi(Xt[a0 : a0 + v], VAL_ALPHAS)
+            else:
+                lo = np.empty((len(VAL_ALPHAS), v))
+                hi = np.empty((len(VAL_ALPHAS), v))
+                pt = np.empty(v)
+                for s in range(0, v, self.val_batch):
+                    e = min(s + self.val_batch, v)
+                    Xb, yb = Xt[a0 + s : a0 + e], yt[a0 + s : a0 + e]
+                    lo[:, s:e], hi[:, s:e], pt[s:e] = base.predict_multi(Xb, VAL_ALPHAS)
+                    base.update(Xb, yb)
+        else:
+            lo = np.empty((len(VAL_ALPHAS), v))
+            hi = np.empty((len(VAL_ALPHAS), v))
+            pt = np.empty(v)
+            models = [copy.deepcopy(base) for _ in VAL_ALPHAS]
+            for k, a in enumerate(VAL_ALPHAS):
+                models[k].alpha = a
+            for s in range(0, v, self.val_batch):
+                e = min(s + self.val_batch, v)
+                Xb, yb = Xt[a0 + s : a0 + e], yt[a0 + s : a0 + e]
+                for k, mdl in enumerate(models):
+                    pi = mdl.predict(Xb)
+                    lo[k, s:e], hi[k, s:e] = pi.lower, pi.upper
+                    if k == 0:
+                        pt[s:e] = pi.point
+                for mdl in models:
+                    mdl.update(Xb, yb)
         b = bt[a0:]
         return _wis(y[a0:], lo + b, hi + b, pt + b, VAL_ALPHAS)
 
