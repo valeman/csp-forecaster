@@ -728,11 +728,11 @@ class CSPUltraEngine(CSPAutoACF):
         return np.column_stack([e_prev, np.zeros(len(X))]), np.asarray(y, float) - b, b
 
     def _modes(self, X):
-        return ["level"] + (["diff"] if X.shape[1] >= 2 else []) + [f"ewm{a}" for a in EWM_A] + ((["ar", "ar_v"] if len(X) < 500 else ["ar"]) if AR_ON and X.shape[1] >= 2 else []) + (["qr"] if QR_ON and X.shape[1] >= 3 else []) + (["qr8"] if QR_ON and QR8_ON and X.shape[1] >= 9 else []) + (["gbq"] if GB_ON and X.shape[1] >= GB_MIN_COLS and len(X) >= GB_MIN_ROWS and not isinstance(self.seasonal_period, str) and int(self.seasonal_period) in GB_SEASONS else []) + [f"sc{a}" for a in SC_A] + [f"kc{a}" for a in KC_A] + [f"kl{a}" for a in KL_A] + [f"rb{a}" for a in RB_A] + (["lh"] if LH_ON else []) + ((["pknn", "pknn4", "pknn2"] if len(X) < 500 else ["pknn", "pknn4"]) if PKNN_ON else [])
+        return ["level"] + (["diff"] if X.shape[1] >= 2 else []) + [f"ewm{a}" for a in EWM_A] + ((["ar", "ar_v"] if len(X) < 500 else ["ar"]) if AR_ON and X.shape[1] >= 2 else []) + (["qr"] if QR_ON and X.shape[1] >= 3 else []) + (["qr8"] if QR_ON and QR8_ON and X.shape[1] >= 9 else []) + (["gbq"] if GB_ON and X.shape[1] >= GB_MIN_COLS and len(X) >= GB_MIN_ROWS and not isinstance(self.seasonal_period, str) and int(self.seasonal_period) in GB_SEASONS else []) + [f"sc{a}" for a in SC_A] + [f"kc{a}" for a in KC_A] + [f"kl{a}" for a in KL_A] + [f"rb{a}" for a in RB_A] + (["lh"] if LH_ON and getattr(self, "_pos", True) else []) + ((["pknn", "pknn4", "pknn2"] if len(X) < 500 else ["pknn", "pknn4"]) if PKNN_ON else [])
 
     def fit(self, X_train, y_train):
         X = np.asarray(X_train, float); X = X.reshape(-1, 1) if X.ndim == 1 else X; y = np.asarray(y_train, float).ravel()
-        self._ytr = y; h = len(y); self._nonneg = bool(h >= 20 and np.all(y >= 0.0))
+        self._ytr = y; h = len(y); self._nonneg = bool(h >= 20 and np.all(y >= 0.0)); self._pos = bool(h >= 20 and np.min(y) > 0.0 and np.min(X[:, 0]) > 0.0)
         forced = getattr(self, "_force", None); proto = None
         if COMB_ON and forced is None:
             self.__dict__.pop("mate_", None); self.__dict__.pop("_last", None); proto = copy.deepcopy(self)
@@ -755,7 +755,7 @@ class CSPUltraEngine(CSPAutoACF):
                     old_vb = self.val_batch; self.val_batch = 1
                     try:
                         cands_short = self._candidates(m, h - v)
-                        short_modes = ["level"] + (["diff"] if X.shape[1] >= 2 else []) + ["ewm0.5", "ewm0.15", "sc1.0", "sc0.5", "sc0.15", "rb1.0", "rb0.15", "lh", "pknn4", "pknn2", "kl1.0"]
+                        short_modes = ["level"] + (["diff"] if X.shape[1] >= 2 else []) + ["ewm0.5", "ewm0.15", "sc1.0", "sc0.5", "sc0.15", "rb1.0", "rb0.15"] + (["lh"] if self._pos else []) + ["pknn4", "pknn2", "kl1.0"]
                         for mode in short_modes:
                             for c in ([1] if mode.startswith("ewm") or _raw(mode) else cands_short):
                                 try: scores[(mode, c)] = self._score(mode, c, X, y, v)

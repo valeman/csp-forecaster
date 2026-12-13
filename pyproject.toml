@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csp-forecaster"
-version = "1.0.1"
+version = "1.1.0"
 description = "Conformal Seasonal Pools (CSP, CSP+, CSP-Ultra): distribution-free probabilistic time-series forecasting"
 readme = "README.md"
 requires-python = ">=3.9"

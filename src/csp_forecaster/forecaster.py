@@ -8,6 +8,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._adapters import CSPAutoACF, PredictionInterval
+from ._multistep import DirectMultiStepModel
 from ._plus import CSPPlusEngine
 from ._ultra import CSPUltraEngine
 
@@ -77,6 +78,7 @@ class CSPForecaster:
         self._history: NDArray[np.float64] = np.array([], dtype=np.float64)
         self._lags: int = 1
         self._is_fitted: bool = False
+        self._multi_cache: dict[tuple[int, int], DirectMultiStepModel] = {}
 
     def fit(
         self,
@@ -114,6 +116,7 @@ class CSPForecaster:
             **self._engine_kwargs,
         )
         self._engine.fit(X_tr, y_tr)
+        self._multi_cache.clear()
         self._is_fitted = True
         return self
 
@@ -139,33 +142,90 @@ class CSPForecaster:
         finally:
             self._engine.alpha = a0
 
+    def _get_multistep(self, steps: int) -> DirectMultiStepModel:
+        key = (int(self._history.size), int(steps))
+        cached = self._multi_cache.get(key)
+        if cached is not None:
+            return cached
+        cands: list[int] = [1]
+        ch_season = self.choice_.get("season", 1)
+        if isinstance(ch_season, (int, np.integer)) and int(ch_season) > 1:
+            cands.append(int(ch_season))
+        if isinstance(self.seasonal_period, (int, np.integer)) and int(self.seasonal_period) > 1:
+            cands.append(int(self.seasonal_period))
+        nonneg = bool(self._history.size >= 20 and np.all(self._history >= 0.0))
+        mdl = DirectMultiStepModel(self._history, steps, seasonal_candidates=cands, nonneg=nonneg)
+        self._multi_cache[key] = mdl
+        return mdl
+
     def forecast(
         self,
         h: int = 1,
         alpha: float | None = None,
     ) -> PredictionInterval:
-        """Produce an ``h``-step-ahead point and interval forecast without mutating state."""
+        """Produce an ``h``-step-ahead point and interval forecast without mutating state.
+
+        For ``h == 1`` this delegates directly to the fitted 1-step engine.
+        For ``h > 1`` this uses direct horizon-calibrated conformal residual pools
+        (``DirectMultiStepModel``) anchored at ``h = 1`` by the fitted 1-step engine
+        for smooth, well-calibrated multi-step uncertainty without recursive collapse.
+        """
         self._check()
         steps = int(h)
         if steps < 1:
             raise ValueError("h must be a positive integer.")
+        a = float(self.alpha if alpha is None else alpha)
         if steps == 1:
-            return self.predict(X_test=None, alpha=alpha)
-        import copy as _copy
+            return self.predict(X_test=None, alpha=a)
 
-        eng = _copy.deepcopy(self._engine)
-        eng.alpha = float(self.alpha if alpha is None else alpha)
-        hist = self._history.copy()
-        lo = np.empty(steps, dtype=np.float64)
-        hi = np.empty(steps, dtype=np.float64)
-        pt = np.empty(steps, dtype=np.float64)
-        for i in range(steps):
-            row = hist[-self._lags :][::-1].reshape(1, -1)
-            pi = eng.predict(row)
-            lo[i], hi[i], pt[i] = float(pi.lower[0]), float(pi.upper[0]), float(pi.point[0])
-            eng.update(row, np.array([pt[i]], dtype=np.float64))
-            hist = np.append(hist, pt[i])
+        ms = self._get_multistep(steps)
+        lo, hi, pt = ms.predict_interval(a)
+        # Step 1 (index 0) uses the fitted 1-step engine for seamless H=1 -> H>1 continuity
+        pi1 = self.predict(X_test=None, alpha=a)
+        l0, h0, p0 = float(pi1.lower[0]), float(pi1.upper[0]), float(pi1.point[0])
+        if np.isfinite(l0) and np.isfinite(h0) and np.isfinite(p0) and l0 <= h0:
+            lo[0], hi[0], pt[0] = l0, h0, float(np.clip(p0, l0, h0))
         return PredictionInterval(lower=lo, upper=hi, point=pt)
+
+    def forecast_quantiles(
+        self,
+        h: int = 1,
+        quantiles: Sequence[float] = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.975, 0.99),
+    ) -> dict[float, NDArray[np.float64]]:
+        """Produce a strictly monotonic multi-step quantile grid for ``h`` steps ahead."""
+        self._check()
+        steps = int(h)
+        if steps < 1:
+            raise ValueError("h must be a positive integer.")
+        qs = sorted({float(q) for q in quantiles})
+        if steps == 1:
+            out: dict[float, NDArray[np.float64]] = {}
+            for q in qs:
+                if abs(q - 0.5) < 1e-12:
+                    pi = self.predict(X_test=None, alpha=0.5)
+                    out[q] = np.array([float(pi.point[0])], dtype=np.float64)
+                elif q < 0.5:
+                    pi = self.predict(X_test=None, alpha=2.0 * q)
+                    out[q] = np.array([float(pi.lower[0])], dtype=np.float64)
+                else:
+                    pi = self.predict(X_test=None, alpha=2.0 * (1.0 - q))
+                    out[q] = np.array([float(pi.upper[0])], dtype=np.float64)
+            mat = np.maximum.accumulate(np.vstack([out[q] for q in qs]), axis=0)
+            return {q: mat[i] for i, q in enumerate(qs)}
+        ms = self._get_multistep(steps)
+        out = ms.predict_quantiles(qs)
+        # Anchor step 0 to fitted 1-step engine, then re-enforce monotonicity across quantiles
+        for q in qs:
+            if abs(q - 0.5) < 1e-12:
+                v0 = float(self.predict(X_test=None, alpha=0.5).point[0])
+            elif q < 0.5:
+                v0 = float(self.predict(X_test=None, alpha=2.0 * q).lower[0])
+            else:
+                v0 = float(self.predict(X_test=None, alpha=2.0 * (1.0 - q)).upper[0])
+            if np.isfinite(v0):
+                out[q][0] = v0
+        mat = np.maximum.accumulate(np.vstack([out[q] for q in qs]), axis=0)
+        return {q: mat[i] for i, q in enumerate(qs)}
 
     def update(
         self,
@@ -191,6 +251,7 @@ class CSPForecaster:
             vals = np.asarray(y_new, dtype=np.float64).ravel()
             self._engine.update(X_u, vals)
             self._history = np.concatenate([self._history, vals])
+        self._multi_cache.clear()
         return self
 
     def run(

@@ -5,6 +5,13 @@ All notable changes to `csp-forecaster` are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-13
+
+### Added & Fixed
+
+- **Native direct multi-step (`H > 1`) conformal calibration (`_multistep.py`, `forecaster.py`):** Replaces naive recursive 1-step point-feedback rollouts in `CSPForecaster.forecast(h)` with strictly causal, distribution-free direct `k`-step volatility-normalized conformal residual pools (`DirectMultiStepModel`) with causal anchor selection (`rw`, `ewm`, damped Holt, seasonal-naive, level-adjusted seasonal, recency-weighted seasonal pool), finite-sample `(n+1)` conformal quantiles, starvation fallbacks for short series, and origin-level caching. Adds `CSPForecaster.forecast_quantiles(h, quantiles=...)` for strictly monotonic multi-step quantile grids. On UCFB v1 Track B (`154` dev datasets / `1,687` windows), `CSP_Ultra v1.1.0` raises multi-step 95% coverage from `0.599` to `0.879` (`+28.0` pp), cuts relative MSIS by `-40.2%` (`1.213 -> 0.726`), and improves CRPS (`0.739 -> 0.717`) with `0` faults while preserving `0.000e+00` bit-identical behavior at `H = 1`.
+- **`LogHoltRobPool` full-series positivity guard (`_ultra.py`):** Gates `"lh"` candidate selection on `min(y_full) > 0` and `min(X[:, 0]) > 0` (not only the internal validation prefix), eliminating a latent edge-case crash on epidemiological/intermittent series that start positive and hit zero late in the training window.
+
 ## [1.0.1] — 2026-12-12
 
 ### Performance (100% Bit-Exact, Zero New Dependencies)
