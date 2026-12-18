@@ -23,4 +23,4 @@ __all__ = [
     "seasonal_candidates",
     "__version__",
 ]
-__version__ = "1.1.0"
+__version__ = "1.2.0"

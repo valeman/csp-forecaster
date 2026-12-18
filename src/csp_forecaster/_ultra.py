@@ -913,6 +913,15 @@ class CSPUltraEngine(CSPAutoACF):
         return dict(zip(alphas, hit / v))
 
     def _mapped(self, alpha):
+        r = self._mapped0(alpha)
+        if not getattr(self, "cal_", None):
+            return r
+        for a in (0.02, 0.05, 0.10):
+            if a < alpha - 1e-9:
+                r = max(r, self._mapped0(a))
+        return r
+
+    def _mapped0(self, alpha):
         if not getattr(self, "cal_", None): return alpha
         need = (1 - alpha) + 0.5 * np.sqrt(alpha * (1 - alpha) / self._v)
         if alpha <= CAL_MIN_ALPHA + 1e-9:
@@ -931,3 +940,597 @@ class CSPUltraEngine(CSPAutoACF):
             return max(ok) if ok else min(band)
         ok = [g for g, c in self.cal_.items() if alpha - 1e-9 <= g <= alpha + MAX_SHIFT + 1e-9 and c >= need]
         return max(ok) if ok else alpha
+
+
+# ---------------- Online Nearest-Analogue Expert (strictly causal, pure NumPy) ----------------
+_AN_ON = True
+_AN_K = 100
+_AN_ETA = 0.1
+_AN_PR = 2.0
+_AN_MIN = 60
+_AN_CAP = 5000
+_AN_G0 = 2.0
+_AN_CAPW = 1.0
+_AN_G = np.array([0.0, 0.25, 0.5])
+_AN_MEMO = {}
+
+
+def _an_ew(x, lam):
+    o = np.empty(len(x))
+    s = float(np.mean(x[:20]))
+    for i, v in enumerate(x.tolist()):
+        s = lam * s + (1.0 - lam) * v
+        o[i] = s
+    return o
+
+
+def _an_feats(y, m, n0):
+    dy = np.diff(y, prepend=y[0])
+    sc = np.mean(np.abs(dy[1:n0])) + 1e-12
+    s = np.maximum(np.concatenate([[sc], _an_ew(np.abs(dy), 0.9)[:-1]]), 0.05 * sc)
+    s2 = 0.5 * s + 0.5 * sc
+    last = np.concatenate([[y[0]], y[:-1]])
+    F = [np.concatenate([np.zeros(p), dy[:-p]]) / s2 for p in range(1, 7)]
+    W = [1.0, 0.8, 0.6, 0.5, 0.4, 0.3]
+    for lam in (0.7, 0.9, 0.97):
+        F.append((last - np.concatenate([[y[0]], _an_ew(y, lam)[:-1]])) / s2)
+        W.append(0.5)
+    F.append(np.log(s / sc))
+    W.append(0.7)
+    if m > 1 and n0 > 3 * m:
+        e = (np.concatenate([np.zeros(m), y[:-m]]) - last) / s2
+        e[:m] = 0.0
+        F.append(e)
+        W.append(0.5)
+        if n0 > 4 * m:
+            e2 = (np.concatenate([np.zeros(2 * m), y[:-2 * m]]) - last) / s2
+            e2[: 2 * m] = 0.0
+            F.append(e2)
+            W.append(0.4)
+        t = np.arange(len(y)) * 2.0 * np.pi / m
+        F += [np.sin(t), np.cos(t)]
+        W += [0.5, 0.5]
+    return np.column_stack(F), np.array(W), dy / s2, s2
+
+
+def _an_cases(y, last, m, n0):
+    key = (len(y), n0, m, hash(y.tobytes()), last.tobytes())
+    r = _AN_MEMO.get(key)
+    if r is not None:
+        return r
+    e = len(y)
+    yy = np.concatenate([y, last[1:], last[-1:]])
+    X, W, zz, s2 = _an_feats(yy, m, n0)
+    sd = np.std(X[10:n0], 0) + 1e-9
+    iq = np.subtract(*np.percentile(X[10:n0], [75, 25], 0)) / 1.35
+    sd = np.where(iq > 1e-6, np.minimum(sd, 3.0 * iq), sd)
+    u = np.clip(X / sd, -8.0, 8.0) * W
+    r = []
+    c0 = u[10:e]
+    for j in range(len(last)):
+        dist = ((c0 - u[e + j]) ** 2).sum(1)
+        K = int(min(max(30, min(_AN_K, len(c0) // 6)), len(c0) - 1))
+        p = np.argpartition(dist, K)[:K]
+        h = np.sqrt(dist[p].max()) + 1e-12
+        w = np.maximum(1.0 - (np.sqrt(dist[p]) / h) ** 3, 0.02)
+        z = zz[10 + p]
+        o = np.argsort(z)
+        w = w[o]
+        cw = np.cumsum(w)
+        r.append((float(last[j]), float(s2[e + j]), z[o], (cw - 0.5 * w) / cw[-1]))
+    if len(_AN_MEMO) > 4:
+        _AN_MEMO.clear()
+    _AN_MEMO[key] = r
+    return r
+
+
+def _an_w(cum, k):
+    p = -np.abs(_AN_G - 0.5) * _AN_PR
+    if k:
+        p = np.clip(p - _AN_ETA * (cum - cum.min()) / ((cum.min() + 1e-3 * cum[2]) / k + 1e-300), -50.0, 50.0)
+    w = np.exp(p)
+    return float((w * _AN_G).sum() / w.sum()) if k else 0.5
+
+
+_an_fit0 = CSPUltraEngine.fit
+_an_predict0 = CSPUltraEngine.predict
+_an_update0 = CSPUltraEngine.update
+
+
+def _an_fit(self, X_train, y_train):
+    self._an = None
+    r = _an_fit0(self, X_train, y_train)
+    try:
+        y = np.asarray(y_train, float).ravel()[-_AN_CAP:]
+        if _AN_ON and getattr(self, "_force", None) is None and len(y) >= _AN_MIN and np.all(np.isfinite(y)):
+            ch = getattr(self, "choice_", None) or {}
+            m = int(ch.get("declared", getattr(self, "seasonal_period", 1)) or 1)
+            self._an = dict(y=y.copy(), n0=len(y), m=m, cp=np.zeros(3), k=0, pend=None)
+    except Exception:
+        self._an = None
+    return r
+
+
+def _an_predict(self, X_test):
+    pi = _an_predict0(self, X_test)
+    st = getattr(self, "_an", None)
+    if st is None:
+        return pi
+    try:
+        st["pend"] = None
+        L = np.asarray(pi.lower, float).ravel()
+        U = np.asarray(pi.upper, float).ravel()
+        P = np.asarray(pi.point, float).ravel()
+        X = np.asarray(X_test, float)
+        X = X.reshape(1, -1) if X.ndim == 1 else X
+        last = X[:, self.lag1_col].astype(float)
+        y = st["y"]
+        if not (len(L) == len(P) == len(X)) or not np.all(np.isfinite(last)) or abs(last[0] - y[-1]) > 1e-9 * max(1.0, abs(y[-1])):
+            return pi
+        a = float(self.alpha)
+        C = _an_cases(y, last, st["m"], st["n0"])
+        q = np.array([[x0 + s * v for v in np.interp([a / 2.0, 1.0 - a / 2.0, 0.5], cw, z)] for x0, s, z, cw in C])
+        if getattr(self, "_nonneg", False):
+            q = np.maximum(q, 0.0)
+        ok = np.isfinite(q).all(1) & np.isfinite(L) & np.isfinite(U) & np.isfinite(P)
+        la = np.where(ok, q[:, 0], L)
+        ua = np.where(ok, q[:, 1], U)
+        pa = np.where(ok, q[:, 2], P)
+        st["pend"] = (P.copy(), pa)
+        wd = np.maximum(U - L, 0.0)
+        c = _AN_CAPW * wd
+        if st["k"] == 0:
+            g0 = (ua - la) <= _AN_G0 * wd
+            la = np.where(g0, la, L)
+            ua = np.where(g0, ua, U)
+        la = np.minimum(np.maximum(la, L - c), U + c)
+        ua = np.maximum(np.minimum(ua, U + c), L - c)
+        pa = np.clip(pa, L, U)
+        wi = _an_w(st["cp"], st["k"])
+        return PredictionInterval(
+            lower=(L + wi * (la - L)).reshape(np.shape(pi.lower)),
+            upper=(U + wi * (ua - U)).reshape(np.shape(pi.upper)),
+            point=(P + wi * (pa - P)).reshape(np.shape(pi.point)),
+        )
+    except Exception:
+        self._an = None
+    return pi
+
+
+def _an_update(self, X_new, y_new):
+    st = getattr(self, "_an", None)
+    if st is not None:
+        try:
+            yv = np.asarray(y_new, float).ravel()
+            p = st["pend"]
+            if not np.all(np.isfinite(yv)):
+                self._an = None
+            else:
+                if p is not None and len(p[0]) == len(yv):
+                    for i, g in enumerate(_AN_G):
+                        st["cp"][i] += float(np.sum(np.abs(yv - (1.0 - g) * p[0] - g * p[1])))
+                    st["k"] += len(yv)
+                st["y"] = np.append(st["y"], yv)
+                st["pend"] = None
+        except Exception:
+            self._an = None
+    return _an_update0(self, X_new, y_new)
+
+
+CSPUltraEngine.fit = _an_fit
+CSPUltraEngine.predict = _an_predict
+CSPUltraEngine.update = _an_update
+
+
+# ---------------- Cycle-Aware Quantile-Forest Expert (optional scikit-learn) ----------------
+_FO_ON = True
+_FO_T = 80
+_FO_LEAF = 5
+_FO_MF = 0.5
+_FO_MS = 0.6
+_FO_MIN = 60
+_FO_LV = 1.10
+_FO_CY_MIN = 0.3
+_FO_G = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+_FO_ETA = 0.4
+_FO_PR = 2.0
+_FO_MEMO = {}
+_FO_FIT = {}
+
+
+def _fo_x(yy, m, n0):
+    X, _, zz, s2 = _an_feats(yy, m, n0)
+    dy = np.diff(yy, prepend=yy[0])
+    last = np.concatenate([[yy[0]], yy[:-1]])
+    ex = (
+        [np.abs(np.concatenate([np.zeros(p), dy[:-p]])) / s2 for p in (1, 2, 3)]
+        + [(last - np.concatenate([np.full(p, yy[0]), last[:-p]])) / s2 for p in (6, 12, 24)]
+        + [last / (np.mean(np.abs(yy[:n0])) + 1e-12)]
+    )
+    return np.column_stack([X] + ex), zz, s2
+
+
+def _fo_cycles(yy, n0):
+    h = np.diff(yy[:n0])
+    n = len(h)
+    mx = min(n // 5, 1500)
+    if mx < 6 or not np.all(np.isfinite(h)):
+        return []
+    A = np.zeros(mx + 2)
+    c_ = np.clip(h, *np.quantile(h, [0.01, 0.99]))
+    for v in (c_, np.abs(c_)):
+        v = v - v.mean()
+        F = np.fft.rfft(v, 2 * n)
+        c = np.fft.irfft(F * np.conj(F))[: mx + 2]
+        if c[0] > 0:
+            A = np.maximum(A, c / c[0] * n / (n - np.arange(mx + 2)))
+    k = np.arange(4, mx + 1)
+    pk = k[(A[k] >= A[k - 1]) & (A[k] >= A[k + 1]) & (A[k] >= max(0.1, 5.0 / np.sqrt(n)))]
+    out = []
+    if not len(pk) or A[pk].max() < _FO_CY_MIN:
+        return []
+    for p in pk[np.argsort(-A[pk], kind="stable")]:
+        if all(min(p % q, q - p % q) > 2 and min(q % p, p - q % p) > 2 for q in out):
+            out.append(int(p))
+        if len(out) == 2:
+            break
+    return out
+
+
+def _fo_cyc(yy, s2, P):
+    dy = np.diff(yy, prepend=yy[0])
+    lag = lambda p, v: np.concatenate([np.zeros(p), v[:-p]])
+    C = []
+    for p in P:
+        a = [lag(p * q, dy) for q in (1, 2, 3)]
+        C += [a[0] / s2, np.abs(a[0]) / s2, sum(a) / 3.0 / s2, sum(np.abs(x) for x in a) / 3.0 / s2]
+    return np.column_stack(C)
+
+
+def _fo_cases(y, last, m, n0):
+    h0 = hash(y[:n0].tobytes())
+    key = (len(y), n0, m, h0, hash(y.tobytes()), last.tobytes())
+    r = _FO_MEMO.get(key)
+    if r is not None:
+        return r
+    e = len(y)
+    yy = np.concatenate([y, last[1:], last[-1:]])
+    X, zz, s2 = _fo_x(yy, m, n0)
+    s0 = 10
+    M = _FO_FIT.get((n0, m, h0))
+    P = _fo_cycles(yy, n0) if M is None else M._fo_P
+    if P:
+        X = np.column_stack([X, _fo_cyc(yy, s2, P)])
+    if M is None:
+        from sklearn.ensemble import RandomForestRegressor
+
+        M = RandomForestRegressor(
+            _FO_T, min_samples_leaf=_FO_LEAF, max_features=_FO_MF,
+            random_state=0, n_jobs=1, max_samples=_FO_MS, bootstrap=True,
+        )
+        t = np.clip(zz[s0:n0], *np.quantile(zz[s0:n0], [0.005, 0.995]))
+        M.fit(
+            X[s0:n0],
+            np.column_stack([t / (t.std() + 1e-12), np.abs(t) / (np.abs(t).std() + 1e-12)]) if P else t,
+        )
+        M._fo_P = P
+        if len(_FO_FIT) > 2:
+            _FO_FIT.clear()
+        _FO_FIT[(n0, m, h0)] = M
+    Lf = M.apply(X[s0 : e + len(last)])
+    past = Lf[: e - s0]
+    zp = zz[s0:e]
+    r = []
+    for j in range(len(last)):
+        eq = past == Lf[e - s0 + j]
+        w = (eq / eq.sum(0)).sum(1)
+        k = w > 0
+        z = zp[k]
+        w = w[k]
+        o = np.argsort(z)
+        w = w[o]
+        cw = np.cumsum(w)
+        r.append((float(last[j]), float(s2[e + j]), z[o], (cw - 0.5 * w) / cw[-1]))
+    if len(_FO_MEMO) > 4:
+        _FO_MEMO.clear()
+    _FO_MEMO[key] = r
+    return r
+
+
+def _fo_w(cum, k):
+    if not k:
+        return 0.75
+    p = np.clip(-np.abs(_FO_G - 0.75) * _FO_PR - _FO_ETA * (cum - cum.min()) / ((cum.min() + 1e-3 * cum[3]) / k + 1e-300), -50.0, 50.0)
+    w = np.exp(p)
+    return float((w * _FO_G).sum() / w.sum())
+
+
+_fo_fit0 = CSPUltraEngine.fit
+_fo_predict0 = CSPUltraEngine.predict
+_fo_update0 = CSPUltraEngine.update
+
+
+def _fo_fit(self, X_train, y_train):
+    self._fo = None
+    r = _fo_fit0(self, X_train, y_train)
+    try:
+        y = np.asarray(y_train, float).ravel()[-_AN_CAP:]
+        if _FO_ON and getattr(self, "_force", None) is None and len(y) >= _FO_MIN and np.all(np.isfinite(y)):
+            import sklearn.ensemble  # noqa: F401
+            ch = getattr(self, "choice_", None) or {}
+            m = int(ch.get("declared", getattr(self, "seasonal_period", 1)) or 1)
+            self._fo = dict(y=y.copy(), n0=len(y), m=m, cp=np.zeros(5), ci=np.zeros(5), k=0, pend=None)
+    except Exception:
+        self._fo = None
+    return r
+
+
+def _fo_predict(self, X_test):
+    pi = _fo_predict0(self, X_test)
+    st = getattr(self, "_fo", None)
+    if st is None:
+        return pi
+    try:
+        st["pend"] = None
+        L = np.asarray(pi.lower, float).ravel()
+        U = np.asarray(pi.upper, float).ravel()
+        P = np.asarray(pi.point, float).ravel()
+        X = np.asarray(X_test, float)
+        X = X.reshape(1, -1) if X.ndim == 1 else X
+        last = X[:, self.lag1_col].astype(float)
+        y = st["y"]
+        if not (len(L) == len(P) == len(X)) or not np.all(np.isfinite(last)) or abs(last[0] - y[-1]) > 1e-9 * max(1.0, abs(y[-1])):
+            return pi
+        a = float(self.alpha)
+        C = _fo_cases(y, last, st["m"], st["n0"])
+        q = np.array([[x0 + s * v for v in np.interp([min(a * _FO_LV, 0.9) / 2.0, 1.0 - min(a * _FO_LV, 0.9) / 2.0, 0.5], cw, z)] for x0, s, z, cw in C])
+        if getattr(self, "_nonneg", False):
+            q = np.maximum(q, 0.0)
+        ok = np.isfinite(q).all(1) & np.isfinite(L) & np.isfinite(U) & np.isfinite(P)
+        la = np.where(ok, q[:, 0], L)
+        ua = np.where(ok, q[:, 1], U)
+        pa = np.where(ok, q[:, 2], P)
+        pr = pa
+        wd = np.maximum(U - L, 0.0)
+        c = _AN_CAPW * wd
+        if st["k"] == 0:
+            g0 = (ua - la) <= _AN_G0 * wd
+            la = np.where(g0, la, L)
+            ua = np.where(g0, ua, U)
+        la = np.minimum(np.maximum(la, L - c), U + c)
+        ua = np.maximum(np.minimum(ua, U + c), L - c)
+        pa = np.clip(pa, L, U)
+        wi = _fo_w(st["ci"], st["k"])
+        wp = _fo_w(st["cp"], st["k"])
+        st["pend"] = (P.copy(), pr, L.copy(), U.copy(), la, ua)
+        return PredictionInterval(
+            lower=(L + wi * (la - L)).reshape(np.shape(pi.lower)),
+            upper=(U + wi * (ua - U)).reshape(np.shape(pi.upper)),
+            point=(P + wp * (pa - P)).reshape(np.shape(pi.point)),
+        )
+    except Exception:
+        self._fo = None
+    return pi
+
+
+def _fo_update(self, X_new, y_new):
+    st = getattr(self, "_fo", None)
+    if st is not None:
+        try:
+            yv = np.asarray(y_new, float).ravel()
+            p = st["pend"]
+            if not np.all(np.isfinite(yv)):
+                self._fo = None
+            else:
+                if p is not None and len(p[0]) == len(yv):
+                    a = float(self.alpha)
+                    for i, g in enumerate(_FO_G):
+                        st["cp"][i] += float(np.sum(np.abs(yv - (1.0 - g) * p[0] - g * p[1])))
+                        l_ = p[2] + g * (p[4] - p[2])
+                        u_ = p[3] + g * (p[5] - p[3])
+                        st["ci"][i] += float(np.sum((u_ - l_) + 2.0 / a * np.maximum(l_ - yv, 0.0) + 2.0 / a * np.maximum(yv - u_, 0.0)))
+                    st["k"] += len(yv)
+                st["y"] = np.append(st["y"], yv)
+                st["pend"] = None
+        except Exception:
+            self._fo = None
+    return _fo_update0(self, X_new, y_new)
+
+
+CSPUltraEngine.fit = _fo_fit
+CSPUltraEngine.predict = _fo_predict
+CSPUltraEngine.update = _fo_update
+
+
+# ---------------- Short-History Additive Exponential-Smoothing Expert (pure NumPy) ----------------
+_ES_ON = True
+_ES_MIN = 20
+_ES_MAX = 200
+_ES_GATE = 0.9
+_ES_G = np.array([0.0, 0.25, 0.5])
+_ES_MEMO = {}
+_ES_P = [(a, b, ph, g) for a in (0.1, 0.3, 0.6, 0.9) for b, ph in ((0.0, 0.0), (0.1, 0.95)) for g in (None, 0.1, 0.4)]
+
+
+def _es_hw(z, n0, m, P):
+    a = np.array([p[0] for p in P])
+    b = np.array([p[1] for p in P])
+    ph = np.array([p[2] for p in P])
+    se = np.array([p[3] is not None for p in P])
+    g = np.array([p[3] or 0.0 for p in P])
+    K = len(P)
+    T = len(z)
+    S = np.zeros((K, m))
+    lv = np.full(K, z[0])
+    if se.any():
+        k = 2 * m
+        t = np.arange(k)
+        r = z[:k] - np.polyval(np.polyfit(t, z[:k], 1), t)
+        s0 = np.array([r[i::m].mean() for i in range(m)])
+        S[se] = s0 - s0.mean()
+        lv[se] = z[:m].mean()
+    tr = np.zeros(K)
+    F = np.empty((K, T))
+    for i in range(T):
+        q = i % m
+        f = lv + ph * tr + S[:, q]
+        F[:, i] = f
+        e = z[i] - f
+        lv = lv + ph * tr + a * e
+        tr = ph * tr + a * b * e
+        S[:, q] += g * (1.0 - a) * e
+    return F
+
+
+def _es_path(yy, n0, m):
+    ms = m if (1 < m <= 60 and n0 >= 2.5 * m) else 1
+    P = [p for p in _ES_P if ms > 1 or p[3] is None]
+    H = [_es_hw(yy, n0, ms, P)]
+    lo = yy[:n0].min()
+    if lo > 0:
+        z = np.log(np.maximum(yy, lo * 0.01))
+        H.append(np.exp(np.minimum(_es_hw(z, n0, ms, P), z[:n0].max() + 2.0)))
+    H = np.vstack(H)
+    i0 = max(n0 // 3, min(2 * ms, n0 - 12), 3)
+    e = np.abs(yy[None, i0:n0] - H[:, i0:n0]).mean(1)
+    w = np.exp(-np.clip((e / (e.min() + 1e-12) - 1.0) * 20.0, 0.0, 50.0))
+    w /= w.sum()
+    f = w @ H
+    r = yy - f
+    sc = np.mean(np.abs(r[i0:n0])) + 1e-12
+    s = np.empty(len(yy))
+    c = sc
+    for i in range(len(yy)):
+        s[i] = 0.5 * c + 0.5 * sc
+        if i >= i0:
+            c = 0.85 * c + 0.15 * abs(r[i])
+    return f, r / s, s, i0
+
+
+def _es_use(y, m):
+    n = len(y)
+    if not (_ES_MIN <= n <= _ES_MAX) or not np.all(np.isfinite(y)):
+        return False
+    f, z, s, i0 = _es_path(y, n, m)
+    nv = np.abs(np.diff(y))[i0 - 1 :].mean()
+    return bool(np.abs(y[i0:] - f[i0:]).mean() < _ES_GATE * nv)
+
+
+def _es_cases(y, last, m, n0):
+    key = (len(y), n0, m, hash(y.tobytes()), last.tobytes())
+    r = _ES_MEMO.get(key)
+    if r is None:
+        e = len(y)
+        f, z, s, i0 = _es_path(np.concatenate([y, last[1:], last[-1:]]), n0, m)
+        v = np.sort(z[i0:e])
+        d = (v[-1] - v[0]) / 8.0
+        v = np.concatenate([[v[0] - d], v, [v[-1] + d]])
+        p = np.arange(len(v)) / (len(v) - 1)
+        r = [(float(f[e + j]), float(s[e + j]), v, p) for j in range(len(last))]
+        if len(_ES_MEMO) > 4:
+            _ES_MEMO.clear()
+        _ES_MEMO[key] = r
+    return r
+
+
+def _es_w(cum, k):
+    if not k:
+        return 0.5
+    p = np.clip(-np.abs(_ES_G - 0.5) * _FO_PR - _FO_ETA * (cum - cum.min()) / ((cum.min() + 1e-3 * cum[2]) / k + 1e-300), -50.0, 50.0)
+    w = np.exp(p)
+    return float((w * _ES_G).sum() / w.sum())
+
+
+_es_fit0 = CSPUltraEngine.fit
+_es_predict0 = CSPUltraEngine.predict
+_es_update0 = CSPUltraEngine.update
+
+
+def _es_fit(self, X_train, y_train):
+    self._es = None
+    r = _es_fit0(self, X_train, y_train)
+    try:
+        y = np.asarray(y_train, float).ravel()
+        if _ES_ON and getattr(self, "_force", None) is None and _ES_MIN <= len(y) <= _ES_MAX:
+            ch = getattr(self, "choice_", None) or {}
+            m = int(ch.get("declared", getattr(self, "seasonal_period", 1)) or 1)
+            if _es_use(y, m):
+                self._es = dict(y=y.copy(), n0=len(y), m=m, cp=np.zeros(3), ci=np.zeros(3), k=0, pend=None)
+    except Exception:
+        self._es = None
+    return r
+
+
+def _es_predict(self, X_test):
+    pi = _es_predict0(self, X_test)
+    st = getattr(self, "_es", None)
+    if st is None:
+        return pi
+    try:
+        st["pend"] = None
+        L = np.asarray(pi.lower, float).ravel()
+        U = np.asarray(pi.upper, float).ravel()
+        P = np.asarray(pi.point, float).ravel()
+        X = np.asarray(X_test, float)
+        X = X.reshape(1, -1) if X.ndim == 1 else X
+        last = X[:, self.lag1_col].astype(float)
+        y = st["y"]
+        if not (len(L) == len(P) == len(X)) or not np.all(np.isfinite(last)) or abs(last[0] - y[-1]) > 1e-9 * max(1.0, abs(y[-1])):
+            return pi
+        a = float(self.alpha)
+        C = _es_cases(y, last, st["m"], st["n0"])
+        q = np.array([[f + s * v for v in np.interp([a / 2.0, 1.0 - a / 2.0, 0.5], p, z)] for f, s, z, p in C])
+        if getattr(self, "_nonneg", False):
+            q = np.maximum(q, 0.0)
+        ok = np.isfinite(q).all(1) & np.isfinite(L) & np.isfinite(U) & np.isfinite(P)
+        la = np.where(ok, q[:, 0], L)
+        ua = np.where(ok, q[:, 1], U)
+        pr = np.where(ok, q[:, 2], P)
+        wd = np.maximum(U - L, 0.0)
+        if st["k"] == 0:
+            g0 = (ua - la) <= _AN_G0 * wd
+            la = np.where(g0, la, L)
+            ua = np.where(g0, ua, U)
+        la = np.minimum(np.maximum(la, L - wd), U + wd)
+        ua = np.maximum(np.minimum(ua, U + wd), L - wd)
+        pa = np.clip(pr, L, U)
+        wi = _es_w(st["ci"], st["k"])
+        wp = _es_w(st["cp"], st["k"])
+        st["pend"] = (P.copy(), pr, L.copy(), U.copy(), la, ua)
+        return PredictionInterval(
+            lower=(L + wi * (la - L)).reshape(np.shape(pi.lower)),
+            upper=(U + wi * (ua - U)).reshape(np.shape(pi.upper)),
+            point=(P + wp * (pa - P)).reshape(np.shape(pi.point)),
+        )
+    except Exception:
+        self._es = None
+    return pi
+
+
+def _es_update(self, X_new, y_new):
+    st = getattr(self, "_es", None)
+    if st is not None:
+        try:
+            yv = np.asarray(y_new, float).ravel()
+            p = st["pend"]
+            a = float(self.alpha)
+            if not np.all(np.isfinite(yv)):
+                self._es = None
+            else:
+                if p is not None and len(p[0]) == len(yv):
+                    for i, g in enumerate(_ES_G):
+                        st["cp"][i] += float(np.sum(np.abs(yv - (1.0 - g) * p[0] - g * p[1])))
+                        l_ = p[2] + g * (p[4] - p[2])
+                        u_ = p[3] + g * (p[5] - p[3])
+                        st["ci"][i] += float(np.sum((u_ - l_) + 2.0 / a * np.maximum(l_ - yv, 0.0) + 2.0 / a * np.maximum(yv - u_, 0.0)))
+                    st["k"] += len(yv)
+                st["y"] = np.append(st["y"], yv)
+                st["pend"] = None
+        except Exception:
+            self._es = None
+    return _es_update0(self, X_new, y_new)
+
+
+CSPUltraEngine.fit = _es_fit
+CSPUltraEngine.predict = _es_predict
+CSPUltraEngine.update = _es_update
